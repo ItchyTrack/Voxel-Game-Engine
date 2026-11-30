@@ -7,18 +7,17 @@ use std::path::PathBuf;
 
 use basic_voxel::{BasicVoxel, MarchingVoxel};
 use voxel_content::{
-	SdfSource, StreamingVoxels, VoxFileSource, VoxelStoreSource,
+	SdfSource, StreamingVoxels, VoxFileGrid, VoxFileSource, VoxelStoreSource,
 };
 use voxel_data::grid::Grid;
 use voxel_data::voxels::VoxelType;
 use voxel_physics::components::VoxelCollider;
 use voxel_lightyear::ReplicateVoxels;
-use voxel_mass::{RotationalInertia, SourceMassAppExt, VoxelMass};
+use voxel_mass::{RotationalInertia, VoxelMass, VoxelMassSourceAppExt};
 use voxel_physics::{
 	AngularVelocity, BallJoint, Impulses, IsStatic, RigidBody, VoxelPhysicsAppExt
 };
-use voxel_sources::{SourceManager, VoxelSourcesAppExt};
-use voxel_streaming::RequestChunkPresence;
+use voxel_sources::{VoxelSourceNode, VoxelSourcesAppExt};
 
 use crate::voxel::spawn_grid::spawn_grid;
 
@@ -30,12 +29,12 @@ pub struct ScenePlugin;
 impl Plugin for ScenePlugin {
 	fn build(&self, app: &mut App) {
 		app
-			.register_voxel_source(SceneVoxFileSource::new())
-			.register_voxel_source(MarchingVoxFileSource::new())
-			.register_voxel_source(SdfSource::new())
+			.add_grid_bound_voxel_source(SceneVoxFileSource::new())
+			.add_grid_bound_voxel_source(MarchingVoxFileSource::new())
+			.add_grid_bound_voxel_source(SdfSource::new())
+			.add_voxel_mass_source::<SceneVoxFileSource>()
+			.add_voxel_mass_source::<MarchingVoxFileSource>()
 			.add_systems(Startup, setup_scene)
-			.register_source_mass::<SceneVoxFileSource>()
-			.register_source_mass::<MarchingVoxFileSource>()
 			.add_physics_apply_systems(drive_orientation);
 	}
 }
@@ -72,20 +71,14 @@ fn drive_orientation(
 
 fn setup_scene(
 	mut commands: Commands,
-	mut source_manager: ResMut<SourceManager>,
+	mut store: Single<&mut VoxelSourceNode<VoxelStoreSource>>,
 ) {
-	{
-		let vox_source = source_manager.get_source_mut::<SceneVoxFileSource>().unwrap();
-		spawn_church(&mut commands, vox_source);
-	}
-	{
-		let marching_vox_source = source_manager.get_source_mut::<MarchingVoxFileSource>().unwrap();
-		spawn_sponza(&mut commands, marching_vox_source);
-	}
+	spawn_church(&mut commands);
+	spawn_sponza(&mut commands);
 	{
 		// spawn_ball_cluster(&mut commands, &store);
 		// spawn_bb8(&mut commands, &mut store, Vec3::new(0.0, 120.0, 0.0));
-		let store = source_manager.get_source_mut::<VoxelStoreSource>().unwrap();
+		let store = store.source_mut();
 		spawn_bb8(&mut commands, store, Vec3::new(30.0, 120.0, 0.0));
 		spawn_bb8(&mut commands, store, Vec3::new(-30.0, 120.0, 0.0));
 		// for x in 0..3 {
@@ -98,7 +91,7 @@ fn setup_scene(
 	}
 }
 
-fn spawn_sponza(commands: &mut Commands, vox_source: &mut MarchingVoxFileSource) {
+fn spawn_sponza(commands: &mut Commands) {
 	let Some(path) = sponza_vox_path() else { return };
 
 	let parent = commands
@@ -112,15 +105,14 @@ fn spawn_sponza(commands: &mut Commands, vox_source: &mut MarchingVoxFileSource)
 		Transform::IDENTITY,
 		Grid::new::<MarchingVoxel>(),
 		GridEditIdManager::default(),
-		RequestChunkPresence,
+		VoxFileGrid::<MarchingVoxel>::new(path, Vec3::ZERO),
 		ReplicateVoxels,
 		VoxelCollider,
 	)).id();
 	commands.entity(parent).add_child(grid);
-	vox_source.set_grid_vox_file(grid, Vec3::ZERO, path);
 }
 
-fn spawn_church(commands: &mut Commands, vox_source: &mut SceneVoxFileSource) {
+fn spawn_church(commands: &mut Commands) {
 	let Some(path) = church_vox_path() else { return };
 
 	let parent = commands
@@ -134,13 +126,12 @@ fn spawn_church(commands: &mut Commands, vox_source: &mut SceneVoxFileSource) {
 			Transform::IDENTITY,
 			Grid::new::<BasicVoxel>(),
 			GridEditIdManager::default(),
-			RequestChunkPresence,
+			VoxFileGrid::<BasicVoxel>::new(path, Vec3::ZERO),
 			ReplicateVoxels,
 			VoxelCollider,
 		))
 		.id();
 	commands.entity(parent).add_child(grid);
-	vox_source.set_grid_vox_file(grid, Vec3::ZERO, path);
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -29,11 +29,8 @@ impl Plugin for ChunkSourcePlugin {
 			use voxel_sources::VoxelSourcesAppExt;
 			let client_chunk_source = ClientChunkSource::default();
 			app.insert_resource(client_chunk_source.clone())
-				.register_voxel_source(client_chunk_source)
-				.add_systems(
-					Update,
-					client_source::register_remote_voxel_grids,
-				);
+				.add_voxel_source(client_chunk_source)
+				.add_observer(client_source::register_remote_voxel_grid);
 		}
 
 		app.add_channel::<ClientToServerChannel>(ordered_reliable_channel())
@@ -50,7 +47,6 @@ impl Plugin for ChunkSourcePlugin {
 			},
 			EditStreamPlugin {
 				enable_client: self.enable_client_chunk_source,
-				enable_server: self.enable_server_chunk_source,
 			},
 			VoxelLoadPlugin {
 				enable_client: self.enable_client_chunk_source,

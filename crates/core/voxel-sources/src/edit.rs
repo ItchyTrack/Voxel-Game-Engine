@@ -1,9 +1,9 @@
 use std::{any::Any, sync::Arc};
 
-use bevy::{ecs::{component::Component, message::Message}, math::IVec3};
+use bevy::{ecs::component::Component, math::IVec3};
 use serde::{Deserialize, Serialize};
 use bile_math::NonZeroRegion;
-use voxel_data::{grid::GridId, voxels::{Voxel, Voxels}};
+use voxel_data::voxels::{Voxel, Voxels};
 use voxel_trees::grid_tree::{GridTree64, U16Cell};
 
 #[typetag::serde(tag = "type")]
@@ -81,7 +81,7 @@ impl GridEdit for RemoveArea {
 	}
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GridEditId(u64);
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -111,33 +111,15 @@ impl GridEditIdManager {
 	}
 }
 
-#[derive(Debug, Message)]
-pub struct GridEditMessage {
-	grid_id: GridId,
-	grid_generation: GridGeneration,
-	edit_id: GridEditId,
-	edit: Arc<dyn GridEdit>,
+/// An edit of a grid, as it is passed to the consumers of the edited voxels.
+#[derive(Debug, Clone)]
+pub struct VoxelEdit {
+	pub id: GridEditId,
+	pub edit: Arc<dyn GridEdit>,
 }
 
-impl GridEditMessage {
-	pub fn new<T: GridEdit>(grid_id: GridId, grid_generation: GridGeneration, grid_edit_id: GridEditId, grid_edit: T) -> Self {
-		Self::from_shared(grid_id, grid_generation, grid_edit_id, Arc::new(grid_edit))
-	}
-
-	pub fn from_shared(
-		grid_id: GridId,
-		grid_generation: GridGeneration,
-		grid_edit_id: GridEditId,
-		grid_edit: Arc<dyn GridEdit>,
-	) -> Self {
-		Self { grid_id, grid_generation, edit_id: grid_edit_id, edit: grid_edit }
-	}
-
-	pub fn grid_id(&self) -> GridId { self.grid_id }
-
-	pub fn grid_generation(&self) -> GridGeneration { self.grid_generation }
-
-	pub fn edit_id(&self) -> GridEditId { self.edit_id }
+impl VoxelEdit {
+	pub fn new(id: GridEditId, edit: Arc<dyn GridEdit>) -> Self { Self { id, edit } }
 
 	pub fn edit(&self) -> &dyn GridEdit { self.edit.as_ref() }
 }

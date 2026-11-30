@@ -1,8 +1,7 @@
 use bevy::prelude::*;
-use bevy_trait_query::RegisterExt;
-use bile_data::DataConsumingNode;
+use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::consuming::BileRegisterStreamingConsumer};
 use lightyear::prelude::{AppTriggerExt, NetworkDirection};
-use voxel_sources::{VoxelData, VoxelSourceNodeSet};
+use voxel_sources::VoxelData;
 
 mod client;
 mod messages;
@@ -13,7 +12,6 @@ use messages::{
 	VoxelLoadCancel,
 	VoxelLoadManifest,
 	VoxelLoadPayload,
-	VoxelLoadReceived,
 	VoxelLoadRequest,
 	VoxelLoadRetry,
 	VoxelPayloadIndex,
@@ -36,8 +34,6 @@ impl Plugin for VoxelLoadPlugin {
 			.add_direction(NetworkDirection::ClientToServer);
 		app.register_event::<VoxelLoadRetry>()
 			.add_direction(NetworkDirection::ClientToServer);
-		app.register_event::<VoxelLoadReceived>()
-			.add_direction(NetworkDirection::ClientToServer);
 		app.register_event::<VoxelLoadManifest>()
 			.add_direction(NetworkDirection::ServerToClient);
 		app.register_event::<VoxelLoadPayload>()
@@ -46,19 +42,12 @@ impl Plugin for VoxelLoadPlugin {
 		if self.enable_server {
 			app.world_mut().spawn((Name::new("Server Voxel Load Node"), ServerVoxelLoadNode::default()));
 			app.init_resource::<PendingVoxelLoads>()
-				.register_component_as::<dyn DataConsumingNode<VoxelData>, ServerVoxelLoadNode>()
+				.register_consumer_streaming::<VoxelData, ServerVoxelLoadNode>()
 				.add_observer(server::receive_voxel_load_request)
 				.add_observer(server::receive_voxel_load_cancel)
 				.add_observer(server::receive_voxel_load_retry)
-				.add_observer(server::receive_voxel_load_received)
-				.add_systems(
-					Update,
-					(
-						server::flush_voxel_data,
-						server::send_pending_voxel_load_responses,
-						server::cleanup_disconnected_requests,
-					).chain().before(VoxelSourceNodeSet),
-				);
+				.add_systems(BileDataSchedule, server::update_voxel_loads.in_set(BileDataSystemSet::Request))
+				.add_systems(Update, (server::send_pending_voxel_load_responses, server::cleanup_disconnected_requests).chain());
 		}
 		if self.enable_client {
 			app.add_observer(client::receive_payload)

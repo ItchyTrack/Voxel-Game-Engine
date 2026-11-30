@@ -10,23 +10,27 @@ use bevy::{
 	prelude::*,
 	tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
-use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData};
-use bile_data::{DataConsumingNode, DataDirtier, DataPasser, DataProducingNode, DataType, DirtyState, Request};
+use bile_data::{
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
+	simple::{self, diff::BileRegisterDiff, producing::BileRegisterSimpleProducer},
+	streaming::{api::StreamId, consuming::{BileRegisterStreamingConsumer, ConsumingNodeAPI, Requester}},
+};
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
-use tile_data::VoxelRegionResult;
 use voxel_data::grid::GridId;
-use voxel_sources::{VoxelData, VoxelRegions, VoxelRequest, VoxelRequester, VoxelSourceNodeSet};
+use voxel_sources::{Gathered, StreamGatherer, VoxelData, VoxelRegion, VoxelRequest, edit::VoxelEdit};
 
 /// The grid and the tile within it.
 pub type TileParams = (GridId, TileKey);
 
-/// Bile data for a tile component built from voxels. Requested through the tile's class.
+/// Bile data for a tile component built from voxels. Requested through the tile's class. An edit of the voxels is
+/// passed on as the diff.
 pub struct TileComponentData<C>(PhantomData<C>);
 
 impl<C: Component + Clone> DataType for TileComponentData<C> {
 	type Params = TileParams;
 	type Data = Option<C>;
+	type Diff = VoxelEdit;
 }
 
 impl<C: Component + Clone> ComponentData for TileComponentData<C> {
@@ -36,18 +40,19 @@ impl<C: Component + Clone> ComponentData for TileComponentData<C> {
 /// Builds a tile component from the voxels of a single [`VoxelRequest`].
 pub trait VoxelTileBuilder: Send + Sync + 'static {
 	type Output: Component + Clone;
-	/// When false, finished tiles keep their component when their voxels are edited.
-	const REBUILD_ON_EDIT: bool = true;
+	/// When true, built tiles are not built again when their voxels are edited, the edit is applied to them with
+	/// [`Self::apply_edit`].
+	const APPLIES_EDITS: bool = false;
 
 	fn voxels(&self, grid: GridId, key: TileKey) -> VoxelRequest;
-	fn build(&self, grid: GridId, key: TileKey, voxels: &[VoxelRegionResult]) -> Option<Self::Output>;
+	fn build(&self, grid: GridId, key: TileKey, voxels: &[VoxelRegion]) -> Option<Self::Output>;
+
+	fn apply_edit(&self, _grid: GridId, _key: TileKey, _output: &mut Option<Self::Output>, _edit: &VoxelEdit) {}
 }
 
 enum TileNodeEvent {
 	Request(TileParams),
-	Drop(TileParams),
-	Voxels(VoxelRequest, VoxelRegions),
-	DirtyVoxels(VoxelRequest),
+	Cancel(TileParams),
 }
 
 struct TileState<C> {
@@ -62,9 +67,10 @@ struct TileState<C> {
 pub struct VoxelTileNode<B: VoxelTileBuilder> {
 	builder: Arc<B>,
 	events: Vec<TileNodeEvent>,
+	voxels: StreamGatherer<VoxelData>,
 	tiles: HashMap<TileParams, TileState<B::Output>>,
 	tiles_by_voxels: HashMap<VoxelRequest, HashSet<TileParams>>,
-	dirtied: Vec<TileParams>,
+	dirtied: Vec<(TileParams, Option<VoxelEdit>)>,
 }
 
 impl<B: VoxelTileBuilder> VoxelTileNode<B> {
@@ -72,55 +78,76 @@ impl<B: VoxelTileBuilder> VoxelTileNode<B> {
 		Self {
 			builder: Arc::new(builder),
 			events: Vec::new(),
+			voxels: StreamGatherer::default(),
 			tiles: HashMap::new(),
 			tiles_by_voxels: HashMap::new(),
 			dirtied: Vec::new(),
 		}
 	}
 
-	fn start_build(&mut self, tile: TileParams, voxels: VoxelRegions) {
+	fn start_build(&mut self, tile: TileParams, voxels: Vec<VoxelRegion>) {
 		let Some(state) = self.tiles.get_mut(&tile) else { return };
 		state.waiting = false;
 		let builder = self.builder.clone();
 		state.build = Some(AsyncComputeTaskPool::get().spawn(async move { builder.build(tile.0, tile.1, &voxels) }));
 	}
 
-	fn request_voxels(&mut self, tile: TileParams, entity: Entity, requester: &mut VoxelRequester) {
-		let Some(state) = self.tiles.get_mut(&tile) else { return };
-		state.build = None;
-		state.waiting = true;
-		if let Some(voxels) = requester.request(state.voxels, entity) {
-			self.start_build(tile, voxels);
+	// The voxels are requested again for every tile that uses them, the delivered ones are gone
+	fn request_voxels(&mut self, voxels: VoxelRequest, entity: Entity, requester: &mut Requester<VoxelData>) {
+		for tile in self.tiles_by_voxels.get(&voxels).into_iter().flatten() {
+			let Some(state) = self.tiles.get_mut(tile) else { continue };
+			state.build = None;
+			state.waiting = true;
 		}
+		self.voxels.request_fresh(requester, entity, voxels);
 	}
 }
 
-impl<B: VoxelTileBuilder> DataProducingNode<TileComponentData<B::Output>> for VoxelTileNode<B> {
+impl<B: VoxelTileBuilder> simple::producing::ProducingNodeAPI<TileComponentData<B::Output>> for VoxelTileNode<B> {
 	fn cost(&self, _request: &Request<TileComponentData<B::Output>>) -> Option<f32> { Some(1.0) }
 
 	fn request(&mut self, request: Request<TileComponentData<B::Output>>) {
 		self.events.push(TileNodeEvent::Request(request.params));
 	}
 
-	fn drop(&mut self, params: &TileParams) {
-		self.events.push(TileNodeEvent::Drop(*params));
+	fn cancel(&mut self, params: &TileParams, latest: DirtyState, oldest: Option<u64>) {
+		// It only builds up to date tiles, so it stops when everything is cancelled
+		if latest != DirtyState::UpToDate || oldest.is_some() { return; }
+		self.events.push(TileNodeEvent::Cancel(*params));
 	}
 }
 
-impl<B: VoxelTileBuilder> DataConsumingNode<VoxelData> for VoxelTileNode<B> {
-	fn pass_data(&mut self, params: &VoxelRequest, _tick: u64, data: VoxelRegions) {
-		self.events.push(TileNodeEvent::Voxels(*params, data));
+impl<B: VoxelTileBuilder> simple::diff::DiffApplyingNode<TileComponentData<B::Output>> for VoxelTileNode<B> {
+	fn diff_cost(&self, _request: &Request<TileComponentData<B::Output>>, _edits: &[VoxelEdit]) -> Option<f32> {
+		B::APPLIES_EDITS.then_some(0.5)
 	}
 
-	fn dirty_data(&mut self, params: &VoxelRequest, _last_clean_tick: u64) {
-		self.events.push(TileNodeEvent::DirtyVoxels(*params));
+	fn apply(&mut self, tile: &TileParams, output: &mut Option<B::Output>, edits: Vec<VoxelEdit>) -> bool {
+		for edit in &edits {
+			self.builder.apply_edit(tile.0, tile.1, output, edit);
+		}
+		true
+	}
+}
+
+impl<B: VoxelTileBuilder> ConsumingNodeAPI<VoxelData> for VoxelTileNode<B> {
+	fn push_data(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
+		self.voxels.push_data(stream_id, params, dirty_state, data);
+	}
+
+	fn finish_data(&mut self, stream_id: StreamId, params: &VoxelRequest) {
+		self.voxels.finish_data(stream_id, params);
+	}
+
+	fn dirty_data(&mut self, params: &VoxelRequest, _last_clean_tick: u64, edit: Option<&VoxelEdit>) {
+		self.voxels.dirty_data(params, edit);
 	}
 }
 
 fn update_voxel_tiles<B: VoxelTileBuilder>(
 	node: Single<(Entity, &mut VoxelTileNode<B>)>,
-	mut requester: VoxelRequester,
-	mut passer: DataPasser<TileComponentData<B::Output>>,
+	mut requester: Requester<VoxelData>,
+	mut passer: simple::producing::DataPasser<TileComponentData<B::Output>>,
 ) {
 	let (entity, node) = node.into_inner();
 	let node = node.into_inner();
@@ -133,32 +160,48 @@ fn update_voxel_tiles<B: VoxelTileBuilder>(
 					TileState { voxels, waiting: false, passed: false, build: None }
 				});
 				if state.waiting || state.build.is_some() { continue; }
-				node.request_voxels(tile, entity, &mut requester);
+				let voxels = state.voxels;
+				state.waiting = true;
+				node.voxels.request_fresh(&mut requester, entity, voxels);
 			}
-			TileNodeEvent::Drop(tile) => {
+			TileNodeEvent::Cancel(tile) => {
 				let Some(state) = node.tiles.remove(&tile) else { continue };
 				let Some(tiles) = node.tiles_by_voxels.get_mut(&state.voxels) else { continue };
 				tiles.remove(&tile);
 				if tiles.is_empty() {
 					node.tiles_by_voxels.remove(&state.voxels);
-					requester.cancel(&state.voxels, entity);
+					node.voxels.cancel(&mut requester, entity, &state.voxels);
 				}
 			}
-			TileNodeEvent::Voxels(voxels, data) => {
+		}
+	}
+
+	for gathered in node.voxels.update(&mut requester, entity) {
+		match gathered {
+			Gathered::Complete(voxels, data) => {
 				let Some(tiles) = node.tiles_by_voxels.get(&voxels) else { continue };
 				let waiting: Vec<_> = tiles.iter().copied().filter(|tile| node.tiles[tile].waiting).collect();
 				for tile in waiting {
 					node.start_build(tile, data.clone());
 				}
 			}
-			TileNodeEvent::DirtyVoxels(voxels) => {
+			Gathered::Dirty(voxels, edit) => {
 				let Some(tiles) = node.tiles_by_voxels.get(&voxels) else { continue };
-				let stale: Vec<_> = tiles.iter().copied().filter(|tile| B::REBUILD_ON_EDIT || !node.tiles[tile].passed).collect();
-				for tile in stale {
-					if node.tiles[&tile].passed {
-						node.dirtied.push(tile);
+				let tiles: Vec<_> = tiles.iter().copied().collect();
+				// Built tiles that apply edits take the edit, the others are built again
+				let applies = B::APPLIES_EDITS && edit.is_some();
+				let mut rebuild = false;
+				for tile in tiles {
+					let passed = node.tiles[&tile].passed;
+					if applies && passed {
+						node.dirtied.push((tile, edit.clone()));
+					} else {
+						if passed { node.dirtied.push((tile, None)); }
+						rebuild = true;
 					}
-					node.request_voxels(tile, entity, &mut requester);
+				}
+				if rebuild {
+					node.request_voxels(voxels, entity, &mut requester);
 				}
 			}
 		}
@@ -175,12 +218,13 @@ fn update_voxel_tiles<B: VoxelTileBuilder>(
 
 fn dirty_voxel_tiles<B: VoxelTileBuilder>(
 	node: Single<&mut VoxelTileNode<B>>,
-	mut dirtier: DataDirtier<TileComponentData<B::Output>>,
+	mut dirtier: simple::producing::DataDirtier<TileComponentData<B::Output>>,
 ) {
 	let mut node = node.into_inner();
 	if node.dirtied.is_empty() { return; }
-	for tile in std::mem::take(&mut node.dirtied) {
-		dirtier.mark_dirty(&tile);
+	let tick = dirtier.current_tick();
+	for (tile, edit) in std::mem::take(&mut node.dirtied) {
+		dirtier.mark_dirty(&tile, tick, edit.as_ref());
 	}
 }
 
@@ -201,9 +245,13 @@ impl TileBuilderAppExt for App {
 		assert!(newly_registered, "tile builder already registered for {}", std::any::type_name::<B::Output>());
 		self.world_mut().spawn((Name::new(std::any::type_name::<B>()), VoxelTileNode::new(builder)));
 		self.add_component_data::<TileComponentData<B::Output>>()
-			.register_component_as::<dyn DataProducingNode<TileComponentData<B::Output>>, VoxelTileNode<B>>()
-			.register_component_as::<dyn DataConsumingNode<VoxelData>, VoxelTileNode<B>>()
-			.add_systems(Update, (dirty_voxel_tiles::<B>, update_voxel_tiles::<B>).chain().before(VoxelSourceNodeSet))
+			.register_producer_simple::<TileComponentData<B::Output>, VoxelTileNode<B>>()
+			.register_diff_applier::<TileComponentData<B::Output>, VoxelTileNode<B>>()
+			.register_consumer_streaming::<VoxelData, VoxelTileNode<B>>()
+			.add_systems(BileDataSchedule, (
+				dirty_voxel_tiles::<B>.in_set(BileDataSystemSet::PropagateDirty),
+				update_voxel_tiles::<B>.in_set(BileDataSystemSet::Request),
+			))
 	}
 
 	fn register_tile_class_component<Class: Component, C: Component + Clone>(&mut self) -> &mut Self {

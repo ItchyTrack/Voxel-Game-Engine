@@ -1,63 +1,165 @@
-use bevy::prelude::Component;
-use rustc_hash::FxHashMap;
+use std::collections::HashMap;
+
+use bevy::prelude::*;
+use bile_components::ComponentData;
+use bile_data::{
+	DataType, DirtyState, Request,
+	simple,
+	streaming::{api::StreamId, consuming::{ConsumingNodeAPI, Requester}},
+};
 use voxel_data::grid::GridId;
-use voxel_sources::SourceId;
+use voxel_sources::{Gathered, StreamGatherer};
 
 use crate::{MassError, MassProperties};
 
-/// A source-local mass replacement returned directly to its registered system.
-#[derive(Clone, Copy, Debug)]
-pub struct SourceMassUpdate {
-	source_id: SourceId,
-	grid: GridId,
-	before: MassProperties,
-	after: MassProperties,
-	new_error: MassError,
+/// A source's part of a grid's mass: the mass of what it owns.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MassPart {
+	pub properties: MassProperties,
+	pub error: MassError,
 }
 
-impl SourceMassUpdate {
-	pub const fn new(source_id: SourceId, grid: GridId, before: MassProperties, after: MassProperties, new_error: MassError) -> Self {
-		Self { source_id, grid, before, after, new_error }
-	}
-
-	pub const fn source_id(&self) -> SourceId { self.source_id }
-	pub const fn grid(&self) -> GridId { self.grid }
-	pub const fn before(&self) -> MassProperties { self.before }
-	pub const fn after(&self) -> MassProperties { self.after }
-	pub const fn new_error(&self) -> MassError { self.new_error }
+/// A change of a source's part of a grid's mass.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MassDelta {
+	pub removed: MassProperties,
+	pub added: MassProperties,
+	pub reserved: MassError,
+	pub released: MassError,
 }
 
-#[derive(Component, Clone, Debug, Default)]
+/// The mass of a grid, gathered from the parts of every source that serves it. Edits pass on their changes as diffs.
+pub struct GridMassParts;
+
+impl DataType for GridMassParts {
+	type Params = GridId;
+	type Data = MassPart;
+	type Diff = MassDelta;
+}
+
+/// The mass of a grid, the sum of the parts of its sources.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct GridMassProperties {
 	nominal: MassProperties,
-	source_errors: FxHashMap<SourceId, MassError>,
-	initialized: bool,
+	error: MassError,
 }
 
 impl GridMassProperties {
 	pub fn new(nominal: MassProperties) -> Self {
-		Self { nominal, source_errors: FxHashMap::default(), initialized: true }
+		Self { nominal, error: MassError::ZERO }
+	}
+
+	pub fn from_parts(parts: &[MassPart]) -> Self {
+		Self {
+			nominal: MassProperties::sum(parts.iter().map(|part| part.properties)),
+			error: parts.iter().fold(MassError::ZERO, |error, part| error.add(part.error)),
+		}
 	}
 
 	pub const fn nominal(&self) -> &MassProperties { &self.nominal }
-	pub const fn is_initialized(&self) -> bool { self.initialized }
-	pub fn source_errors(&self) -> &FxHashMap<SourceId, MassError> { &self.source_errors }
-	pub fn source_error(&self, source_id: SourceId) -> Option<MassError> { self.source_errors.get(&source_id).copied() }
 
-	pub fn aggregate_error(&self) -> MassError {
-		self.source_errors.values().copied().fold(MassError::ZERO, MassError::add)
+	pub const fn error(&self) -> MassError { self.error }
+
+	pub fn apply(&mut self, delta: &MassDelta) {
+		self.nominal = self.nominal.replaced([(delta.removed, delta.added)]);
+		self.error = self.error.expanded(delta.reserved).reduced(delta.released);
+	}
+}
+
+/// The [`GridMassProperties`] component of a grid. Grids want it on the side that is authoritative for mass.
+pub struct GridMass;
+
+impl DataType for GridMass {
+	type Params = GridId;
+	type Data = Option<GridMassProperties>;
+	type Diff = ();
+}
+
+impl ComponentData for GridMass {
+	type Component = GridMassProperties;
+}
+
+/// Sums the parts of [`GridMassParts`] into [`GridMass`].
+#[derive(Component, Default)]
+pub struct GridMassNode {
+	gatherer: StreamGatherer<GridMassParts>,
+	requested: Vec<GridId>,
+	cancelled: Vec<GridId>,
+	masses: HashMap<GridId, GridMassProperties>,
+	dirtied: Vec<GridId>,
+}
+
+impl simple::producing::ProducingNodeAPI<GridMass> for GridMassNode {
+	fn cost(&self, _request: &Request<GridMass>) -> Option<f32> { Some(1.0) }
+
+	fn request(&mut self, request: Request<GridMass>) {
+		self.requested.push(request.params);
 	}
 
-	pub fn apply(&mut self, change: &SourceMassUpdate) {
-		self.apply_batch(std::iter::once(change));
+	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
+		// It only passes up to date mass, so it stops when everything is cancelled
+		if latest != DirtyState::UpToDate || oldest.is_some() { return; }
+		self.cancelled.push(*grid);
+	}
+}
+
+impl ConsumingNodeAPI<GridMassParts> for GridMassNode {
+	fn push_data(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, part: MassPart) {
+		self.gatherer.push_data(stream_id, grid, dirty_state, part);
 	}
 
-	pub fn apply_batch<'a>(&mut self, changes: impl IntoIterator<Item = &'a SourceMassUpdate>) {
-		let changes: Vec<_> = changes.into_iter().collect();
-		self.nominal = self.nominal.replaced(changes.iter().map(|change| (change.before, change.after)));
-		for change in changes {
-			self.source_errors.insert(change.source_id, change.new_error);
+	fn finish_data(&mut self, stream_id: StreamId, grid: &GridId) {
+		self.gatherer.finish_data(stream_id, grid);
+	}
+
+	fn dirty_data(&mut self, grid: &GridId, _last_clean_tick: u64, delta: Option<&MassDelta>) {
+		self.gatherer.dirty_data(grid, delta);
+	}
+}
+
+pub(crate) fn update_grid_masses(
+	node: Single<(Entity, &mut GridMassNode)>,
+	mut requester: Requester<GridMassParts>,
+	mut passer: simple::producing::DataPasser<GridMass>,
+) {
+	let (entity, node) = node.into_inner();
+	let node = node.into_inner();
+	for grid in std::mem::take(&mut node.cancelled) {
+		node.gatherer.cancel(&mut requester, entity, &grid);
+		node.masses.remove(&grid);
+	}
+	for grid in std::mem::take(&mut node.requested) {
+		match node.masses.get(&grid) {
+			Some(mass) => passer.pass_data(entity, &grid, DirtyState::UpToDate, Some(*mass)),
+			None => node.gatherer.request(&mut requester, entity, grid),
 		}
-		self.initialized = true;
+	}
+	for gathered in node.gatherer.update(&mut requester, entity) {
+		match gathered {
+			Gathered::Complete(grid, parts) => {
+				let mass = GridMassProperties::from_parts(&parts);
+				node.masses.insert(grid, mass);
+				passer.pass_data(entity, &grid, DirtyState::UpToDate, Some(mass));
+			}
+			Gathered::Dirty(grid, Some(delta)) => {
+				let Some(mass) = node.masses.get_mut(&grid) else { continue };
+				mass.apply(&delta);
+				node.dirtied.push(grid);
+			}
+			Gathered::Dirty(grid, None) => {
+				node.masses.remove(&grid);
+				node.gatherer.restart(&mut requester, entity, &grid);
+				node.dirtied.push(grid);
+			}
+		}
+	}
+}
+
+pub(crate) fn dirty_grid_masses(node: Single<&mut GridMassNode>, mut dirtier: simple::producing::DataDirtier<GridMass>) {
+	let mut node = node.into_inner();
+	if node.dirtied.is_empty() { return; }
+	let tick = dirtier.current_tick();
+	for grid in std::mem::take(&mut node.dirtied) {
+		dirtier.mark_dirty(&grid, tick, None);
 	}
 }

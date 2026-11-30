@@ -1,46 +1,58 @@
-mod request;
-mod source_manager;
-pub mod edit;
-mod source;
-mod forgotten_chunks;
+mod binding;
 mod data;
-mod edit_interest;
+pub mod edit;
+mod gatherer;
 mod node;
-pub use forgotten_chunks::ForgottenChunks;
+mod ownership;
+mod source;
 
 use bevy::prelude::*;
-use bevy_trait_query::RegisterExt;
-use bile_data::{BileAddDataType, BileDataPlugin, DataProducingNode};
-
-use crate::{edit::GridEditMessage, source_manager::publish_source_results_messages};
-pub use crate::{
-	data::{PresenceRegions, PresenceRequester, VoxelData, VoxelPresence, VoxelRegions, VoxelRequest, VoxelRequester},
-	edit_interest::{ChunkEditInterest, ChunkEditInterestChanged},
-	node::VoxelSourceNode,
-	request::{RequestId, SourceResult, SourceResultData},
-	source::{ChunkSource, SourceCoverage, SourceHandle, SourceId},
-	source_manager::SourceManager,
+use bile_data::{
+	BileDataPlugin, BileDataSchedule, BileDataSystemSet,
+	streaming::{gather::BileRegisterGather, storage::BileAddStreamingStorage},
 };
 
+pub use crate::{
+	binding::GridBoundSource,
+	data::{VoxelData, VoxelPresence, VoxelRegion, VoxelRequest},
+	gatherer::{Gathered, StreamGatherer},
+	node::VoxelSourceNode,
+	ownership::{SourceId, VoxelOwnership, VoxelSourceChanged},
+	source::{PresenceSink, SourceRequest, VoxelSink, VoxelSource},
+};
+
+#[derive(Resource, Default)]
+struct SourceIds(usize);
+
 pub trait VoxelSourcesAppExt {
-	fn register_voxel_source<S: ChunkSource + 'static>(&mut self, source: S) -> &mut Self;
+	/// Spawns the Bile node of the source. Requests are gathered from every source that serves their grid.
+	fn add_voxel_source<S: VoxelSource>(&mut self, source: S) -> &mut Self;
+
+	/// Adds the source, it serves the grids with its binding component.
+	fn add_grid_bound_voxel_source<S: GridBoundSource>(&mut self, source: S) -> &mut Self;
 }
 
 impl VoxelSourcesAppExt for App {
-	fn register_voxel_source<S: ChunkSource + 'static>(&mut self, source: S) -> &mut Self {
-		self.world_mut()
-			.get_resource_or_init::<SourceManager>()
-			.add_source(source);
-		self
+	fn add_voxel_source<S: VoxelSource>(&mut self, mut source: S) -> &mut Self {
+		if !self.is_plugin_added::<VoxelSourcesPlugin>() {
+			self.add_plugins(VoxelSourcesPlugin);
+		}
+		let mut ids = self.world_mut().get_resource_or_init::<SourceIds>();
+		let id = SourceId(ids.0);
+		ids.0 += 1;
+		let ownership = self.world().resource::<VoxelOwnership>().clone();
+		source.init(id, ownership.clone());
+		self.world_mut().spawn((Name::new(std::any::type_name::<S>()), VoxelSourceNode::new(id, source, ownership)));
+		self.register_producer_gather::<VoxelData, VoxelSourceNode<S>>()
+			.register_producer_gather::<VoxelPresence, VoxelSourceNode<S>>()
+			.add_systems(BileDataSchedule, node::pass_source_data::<S>.in_set(BileDataSystemSet::PassData))
+	}
+
+	fn add_grid_bound_voxel_source<S: GridBoundSource>(&mut self, source: S) -> &mut Self {
+		self.add_voxel_source(source)
+			.add_systems(PreUpdate, binding::sync_grid_bindings::<S>)
 	}
 }
-
-#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct VoxelSourcesSet;
-
-/// Runs in `Update`. Nodes that request [`VoxelData`] or [`VoxelPresence`] should run before it.
-#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct VoxelSourceNodeSet;
 
 #[derive(Default)]
 pub struct VoxelSourcesPlugin;
@@ -48,23 +60,11 @@ pub struct VoxelSourcesPlugin;
 impl Plugin for VoxelSourcesPlugin {
 	fn build(&self, app: &mut App) {
 		if !app.is_plugin_added::<BileDataPlugin>() {
-			app.add_plugins(BileDataPlugin::default());
+			app.add_plugins(BileDataPlugin);
 		}
-		app.bile_add_data_type::<VoxelData>();
-		app.bile_add_data_type::<VoxelPresence>();
-		app.world_mut().spawn((Name::new("Voxel Source Node"), VoxelSourceNode::default()));
-		app.init_resource::<SourceManager>()
-			.add_message::<SourceResult>()
-			.add_message::<GridEditMessage>()
-			.add_message::<ChunkEditInterestChanged>()
-			.register_component_as::<dyn DataProducingNode<VoxelData>, VoxelSourceNode>()
-			.register_component_as::<dyn DataProducingNode<VoxelPresence>, VoxelSourceNode>()
-			.add_systems(PreUpdate, publish_source_results_messages.in_set(VoxelSourcesSet))
-			.add_systems(Update, (
-				node::process_voxel_requests,
-				node::dirty_edited_voxels,
-				node::receive_voxel_results,
-				node::publish_edit_interest_changes,
-			).chain().in_set(VoxelSourceNodeSet));
+		app.add_streaming_storage::<VoxelData>()
+			.add_streaming_storage::<VoxelPresence>()
+			.init_resource::<VoxelOwnership>()
+			.add_message::<VoxelSourceChanged>();
 	}
 }

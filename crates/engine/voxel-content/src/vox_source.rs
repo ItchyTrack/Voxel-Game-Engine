@@ -1,23 +1,20 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
-use bevy::math::{IVec3, Quat, UVec3, Vec3};
+use bevy::{math::{IVec3, Quat, UVec3, Vec3}, prelude::Component};
 use voxel_data::{
 	compressed_voxels::CompressedVoxels,
 	grid::GridId,
-	voxels::{VoxelType, VoxelTypeId, Voxels},
+	voxels::{VoxelType, Voxels},
 };
-use voxel_mass::{
-	MassError, MassProperties, SourceMass, SourceMassUpdate, VoxelMassReaders,
-	mass_properties_of_voxels,
-};
+use voxel_mass::{MassError, MassPart, MassProperties, VoxelMassReaders, VoxelMassSource, mass_properties_of_voxels};
 use voxel_trees::grid_tree::NonZeroRegion;
-use voxel_sources::{ForgottenChunks, ChunkSource, RequestId, SourceCoverage, SourceHandle, edit::GridGeneration};
-use tile_data::{chunk_aligned, chunk_of, chunk_origin, chunk_region, chunks_in};
+use voxel_sources::{GridBoundSource, PresenceSink, SourceRequest, VoxelSink, VoxelSource};
+use tile_data::{chunk_aligned, chunk_of, chunk_origin, chunk_region};
 use tile_data::CHUNK_SIZE;
-use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
+use voxel_tasks::AsyncPriorityTaskPool;
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,23 +27,39 @@ pub trait VoxMaterialVoxel: VoxelType {
 	fn from_vox_material(material: VoxMaterial) -> Self;
 }
 
+/// Serves the voxels of `.vox` files to the grids with a [`VoxFileGrid`] of the same voxel type.
 pub struct VoxFileSource<T: VoxMaterialVoxel> {
 	inner: Arc<VoxFileSourceInner<T>>,
-	initialized_mass: HashMap<GridId, (GridBinding, MassProperties)>,
+	masses: HashMap<GridId, (GridBinding, MassProperties)>,
 }
 
 struct VoxFileSourceInner<T: VoxMaterialVoxel> {
 	_voxel_type: PhantomData<T>,
-	handle: OnceLock<SourceHandle>,
 	bindings: RwLock<HashMap<GridId, GridBinding>>,
 	files: RwLock<HashMap<PathBuf, FileCache>>,
-	forgotten: ForgottenChunks,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct GridBinding {
 	path: PathBuf,
 	offset: IVec3,
+}
+
+/// The `.vox` file a grid's voxels come from, placed at an offset in the grid.
+#[derive(Component)]
+pub struct VoxFileGrid<T: VoxMaterialVoxel> {
+	binding: GridBinding,
+	_voxel_type: PhantomData<fn() -> T>,
+}
+
+impl<T: VoxMaterialVoxel> VoxFileGrid<T> {
+	pub fn new(path: impl Into<PathBuf>, pos: Vec3) -> Self {
+		Self { binding: GridBinding { path: path.into(), offset: pos.as_ivec3() }, _voxel_type: PhantomData }
+	}
+}
+
+impl<T: VoxMaterialVoxel> Clone for VoxFileGrid<T> {
+	fn clone(&self) -> Self { Self { binding: self.binding.clone(), _voxel_type: PhantomData } }
 }
 
 #[derive(Default)]
@@ -62,20 +75,11 @@ impl<T: VoxMaterialVoxel> VoxFileSource<T> {
 		Self {
 			inner: Arc::new(VoxFileSourceInner {
 				_voxel_type: PhantomData,
-				handle: OnceLock::new(),
 				bindings: RwLock::new(HashMap::new()),
 				files: RwLock::new(HashMap::new()),
-				forgotten: ForgottenChunks::default(),
 			}),
-			initialized_mass: HashMap::new(),
+			masses: HashMap::new(),
 		}
-	}
-
-	pub fn set_grid_vox_file(&self, grid: GridId, pos: Vec3, path: impl Into<PathBuf>) {
-		self.inner.bindings.write().unwrap().insert(grid, GridBinding {
-			path: path.into(),
-			offset: pos.as_ivec3(),
-		});
 	}
 }
 
@@ -244,70 +248,44 @@ impl<T: VoxMaterialVoxel> VoxFileSourceInner<T> {
 	}
 }
 
-impl<T: VoxMaterialVoxel> ChunkSource for VoxFileSource<T> {
-	fn init(&mut self, handle: SourceHandle) {
-		let _ = self.inner.handle.set(handle);
+impl<T: VoxMaterialVoxel> GridBoundSource for VoxFileSource<T> {
+	type Binding = VoxFileGrid<T>;
+
+	fn bind(&mut self, grid: GridId, binding: VoxFileGrid<T>) {
+		self.inner.bindings.write().unwrap().insert(grid, binding.binding);
 	}
 
-	fn request_voxels(
-		&mut self,
-		request_id: RequestId,
-		cancellation: &CancellationToken,
-		grid: GridId,
-		region: NonZeroRegion,
-		_lod: u8,
-		_voxel_type: Option<VoxelTypeId>,
-		generation: GridGeneration,
-	) -> SourceCoverage {
-		let Some(binding) = self.inner.binding(grid) else { return SourceCoverage::None; };
+	fn unbind(&mut self, grid: GridId) {
+		self.inner.bindings.write().unwrap().remove(&grid);
+		self.masses.remove(&grid);
+	}
+}
 
-		let owned_chunks: Vec<_> = chunks_in(region).filter(|&chunk| !self.inner.forgotten.contains(grid, chunk)).collect();
-		let coverage = if owned_chunks.is_empty() {
-			return SourceCoverage::None;
-		} else if owned_chunks.len() == chunks_in(region).count() {
-			SourceCoverage::All
-		} else {
-			SourceCoverage::Some
-		};
+impl<T: VoxMaterialVoxel> VoxelSource for VoxFileSource<T> {
+	fn serves(&self, grid: GridId) -> bool {
+		self.inner.bindings.read().unwrap().contains_key(&grid)
+	}
 
+	fn request_voxels(&mut self, request: SourceRequest, sink: VoxelSink) {
+		let SourceRequest { request, owned_chunks, cancellation } = request;
+		let Some(binding) = self.inner.binding(request.grid) else { return };
 		let source = self.inner.clone();
-		let handle = self.inner.handle.get().expect("VOX source was not initialized").clone();
-		let cancellation = cancellation.clone();
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
 			let _span = bevy::log::info_span!("VoxSource build").entered();
 			for chunk in owned_chunks {
 				if cancellation.is_cancelled() { break; }
 				if let Some(voxels) = source.translated_chunk(&binding, chunk) {
-					handle.voxels(request_id, grid, chunk_region(chunk), 0, generation, voxels);
+					sink.voxels(chunk_region(chunk), 0, voxels);
 				}
 			}
-			handle.voxels_loaded(request_id, generation);
 		});
-		coverage
 	}
 
-	fn request_presence(
-		&mut self,
-		request_id: RequestId,
-		_cancellation: CancellationToken,
-		grid: GridId,
-	) {
-		let handle = self.inner.handle.get().expect("VOX source was not initialized");
+	fn request_presence(&mut self, grid: GridId, sink: PresenceSink) {
 		if let Some(binding) = self.inner.binding(grid)
 			&& let Some(region) = self.inner.translated_available_area(&binding) {
-			handle.presence(request_id, grid, region);
+			sink.region(region);
 		}
-		handle.presence_loaded(request_id);
-	}
-
-	fn acquire_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		if self.inner.binding(grid).is_none() { return; }
-		self.inner.forgotten.remember_area(grid, region);
-	}
-
-	fn relinquish_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		if self.inner.binding(grid).is_none() { return; }
-		self.inner.forgotten.forget_area(grid, region);
 	}
 }
 
@@ -321,36 +299,26 @@ pub fn vox_file_source<T: VoxMaterialVoxel>() -> VoxFileSource<T> {
 	VoxFileSource::new()
 }
 
-impl<T: VoxMaterialVoxel> SourceMass for VoxFileSource<T> {
-	fn take_mass_updates(&mut self, readers: &VoxelMassReaders) -> Vec<SourceMassUpdate> {
-		let bindings: Vec<_> = self.inner.bindings.read().unwrap()
-			.iter()
-			.map(|(&grid, binding)| (grid, binding.clone()))
-			.collect();
-		let source_id = self.inner.handle.get().expect("VOX source was not initialized").id();
-		let mut mass_updates = Vec::new();
-		for (grid, binding) in bindings {
-			if self.initialized_mass.get(&grid).is_some_and(|(current, _)| current == &binding) {
-				continue;
-			}
-			self.inner.ensure_file_loaded(&binding.path);
-			let mut mass = MassProperties::ZERO;
-			let files = self.inner.files.read().unwrap();
-			if let Some(cache) = files.get(&binding.path) {
-				for (&chunk, compressed) in &cache.chunks {
-					let voxels = compressed.decompress().expect("cached VOX chunk failed to decompress");
-					let origin = chunk_origin(chunk) + binding.offset;
-					let Some(exact) = mass_properties_of_voxels(readers, &voxels, origin) else { continue };
-					mass = mass.add(exact);
-				}
-			}
-			drop(files);
-
-			let previous = self.initialized_mass.insert(grid, (binding, mass))
-				.map_or(MassProperties::ZERO, |(_, previous)| previous);
-			mass_updates.push(SourceMassUpdate::new(source_id, grid, previous, mass, MassError::ZERO));
+impl<T: VoxMaterialVoxel> VoxelMassSource for VoxFileSource<T> {
+	fn grid_mass(&mut self, grid: GridId, readers: &VoxelMassReaders) -> Option<MassPart> {
+		let binding = self.inner.binding(grid)?;
+		if let Some((current, mass)) = self.masses.get(&grid) && current == &binding {
+			return Some(MassPart { properties: *mass, error: MassError::ZERO });
 		}
-		mass_updates
+		self.inner.ensure_file_loaded(&binding.path);
+		let mut mass = MassProperties::ZERO;
+		let files = self.inner.files.read().unwrap();
+		if let Some(cache) = files.get(&binding.path) {
+			for (&chunk, compressed) in &cache.chunks {
+				let voxels = compressed.decompress().expect("cached VOX chunk failed to decompress");
+				let origin = chunk_origin(chunk) + binding.offset;
+				let Some(exact) = mass_properties_of_voxels(readers, &voxels, origin) else { continue };
+				mass = mass.add(exact);
+			}
+		}
+		drop(files);
+		self.masses.insert(grid, (binding, mass));
+		Some(MassPart { properties: mass, error: MassError::ZERO })
 	}
 }
 

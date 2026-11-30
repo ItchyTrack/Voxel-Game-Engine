@@ -38,7 +38,7 @@ impl VoxelTileBuilder for VoxelRasterTileBuilder {
 		VoxelRequest { grid, area: key.region, lod: key.lod.saturating_sub(self.lod_levels), voxel_type: Some(self.voxel_type) }
 	}
 
-	fn build(&self, _grid: GridId, key: TileKey, inputs: &[VoxelRegionResult]) -> Option<RasterTileData> {
+	fn build(&self, _grid: GridId, key: TileKey, inputs: &[std::sync::Arc<VoxelRegionResult>]) -> Option<RasterTileData> {
 		let area = key.region;
 		let voxel_lod = key.lod.saturating_sub(self.lod_levels);
 		let voxels = self.reducers.reduce(area, voxel_lod, self.voxel_type, inputs)?;

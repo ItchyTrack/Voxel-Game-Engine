@@ -1,6 +1,5 @@
 use bevy::prelude::*;
-use bevy_trait_query::RegisterExt;
-use bile_data::{BileDataSchedule, DataConsumingNode};
+use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::consuming::BileRegisterStreamingConsumer};
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, TileInstances, TileKey};
 use voxel_data::grid::Grid;
 use voxel_sources::VoxelPresence;
@@ -8,12 +7,11 @@ use voxel_sources::VoxelPresence;
 mod presence;
 mod tile_node;
 
-pub use presence::{ChunkPresenceNode, RequestChunkPresence, bounds_of_chunks};
+pub use presence::{ChunkPresenceNode, bounds_of_chunks};
 pub use tile_node::{TileBuilderAppExt, TileComponentData, TileParams, VoxelTileBuilder, VoxelTileNode};
 
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VoxelTileSourceSet {
-	Ingest,
 	Receive,
 }
 
@@ -40,13 +38,12 @@ impl Plugin for VoxelStreamingPlugin {
 			app.add_plugins(bile_tiles::TileDataPlugin);
 		}
 		app.world_mut().spawn((Name::new("Chunk Presence Node"), ChunkPresenceNode::default()));
-		app.register_component_as::<dyn DataConsumingNode<VoxelPresence>, ChunkPresenceNode>();
+		app.register_consumer_streaming::<VoxelPresence, ChunkPresenceNode>();
 		app.register_required_components::<Grid, TileInstances>();
 		app.add_message::<bile_components::ComponentResolved>()
 			.add_message::<bile_region_loader::RegionUpdated>()
-			.configure_sets(PreUpdate, VoxelTileSourceSet::Ingest.after(voxel_sources::VoxelSourcesSet))
 			.configure_sets(BileTilesSchedule, VoxelTileSourceSet::Receive.before(BileTilesSystemSet::UpdateReadyClasses))
-			.add_systems(PreUpdate, presence::update_presence.in_set(VoxelTileSourceSet::Ingest))
+			.add_systems(BileDataSchedule, presence::update_presence.in_set(BileDataSystemSet::Request))
 			.add_systems(BileTilesSchedule, presence::publish_bounds_updates.in_set(VoxelTileSourceSet::Receive))
 			.add_observer(place_tile)
 			.add_systems(

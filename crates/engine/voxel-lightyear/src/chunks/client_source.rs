@@ -1,12 +1,9 @@
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
-use bile_math::NonZeroRegion;
-use tile_data::chunks_in;
 use voxel_data::grid::GridId;
-use voxel_data::voxels::VoxelTypeId;
-use voxel_sources::{ForgottenChunks, ChunkSource, RequestId, SourceCoverage, SourceHandle, edit::GridGeneration};
+use voxel_sources::{PresenceSink, SourceRequest, VoxelSink, VoxelSource};
 use voxel_tasks::CancellationToken;
 
 use super::presence::ClientPresenceRegistry;
@@ -15,81 +12,34 @@ use crate::ReplicateVoxels;
 
 #[derive(Default)]
 pub(super) struct ClientChunkSourceState {
-	pub handle: OnceLock<SourceHandle>,
 	pub presence: Mutex<ClientPresenceRegistry>,
 	pub loads: Mutex<ClientLoadRegistry>,
 	pub remote_grids: Mutex<HashSet<GridId>>,
-	pub forgotten: ForgottenChunks,
 }
 
+/// Loads the voxels of replicated grids from the server. The node and the resource share the state.
 #[derive(Clone, Default, Resource)]
 pub struct ClientChunkSource {
 	pub(super) state: Arc<ClientChunkSourceState>,
 }
 
-impl ChunkSource for ClientChunkSource {
-	fn init(&mut self, handle: SourceHandle) {
-		let _ = self.state.handle.set(handle);
+impl VoxelSource for ClientChunkSource {
+	fn serves(&self, grid: GridId) -> bool {
+		self.state.remote_grids.lock().unwrap().contains(&grid)
 	}
 
-	fn request_voxels(
-		&mut self,
-		request_id: RequestId,
-		cancellation: &CancellationToken,
-		grid: GridId,
-		region: NonZeroRegion,
-		lod: u8,
-		voxel_type: Option<VoxelTypeId>,
-		generation: GridGeneration,
-	) -> SourceCoverage {
-		if cancellation.is_cancelled() || !self.state.remote_grids.lock().unwrap().contains(&grid) {
-			return SourceCoverage::None;
-		}
-		let accepted_chunks: HashSet<_> = chunks_in(region).filter(|&chunk| !self.state.forgotten.contains(grid, chunk)).collect();
-		if accepted_chunks.is_empty() { return SourceCoverage::None; }
-		let coverage = if accepted_chunks.len() == chunks_in(region).count() { SourceCoverage::All } else { SourceCoverage::Some };
-		self.state.loads.lock().unwrap().request_voxels(
-			request_id,
-			cancellation,
-			grid,
-			region,
-			lod,
-			voxel_type,
-			generation,
-			accepted_chunks,
-		);
-		coverage
+	fn request_voxels(&mut self, request: SourceRequest, sink: VoxelSink) {
+		let SourceRequest { request, owned_chunks, cancellation } = request;
+		self.state.loads.lock().unwrap().request_voxels(sink, cancellation, request, owned_chunks.into_iter().collect());
 	}
 
-	fn request_presence(
-		&mut self,
-		request_id: RequestId,
-		cancellation: CancellationToken,
-		grid: GridId,
-	) {
-		if cancellation.is_cancelled() { return; }
-		if self.state.remote_grids.lock().unwrap().contains(&grid) {
-			self.state.presence.lock().unwrap().request(request_id, cancellation, grid);
-		} else if let Some(handle) = self.state.handle.get() {
-			handle.presence_loaded(request_id);
-		}
-	}
-
-	fn acquire_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		self.state.forgotten.remember_area(grid, region);
-	}
-
-	fn relinquish_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		self.state.forgotten.forget_area(grid, region);
+	fn request_presence(&mut self, grid: GridId, sink: PresenceSink) {
+		// The presence is not cancelled on its own, it is done when the server finished it
+		self.state.presence.lock().unwrap().request(sink, CancellationToken::new(), grid);
 	}
 }
 
-pub(super) fn register_remote_voxel_grids(
-	source: Res<ClientChunkSource>,
-	grids: Query<GridId, With<ReplicateVoxels>>,
-) {
-	let mut remote_grids = source.state.remote_grids.lock().unwrap();
-	for grid in &grids {
-		remote_grids.insert(grid);
-	}
+/// Right away, requests for the grid can be made from any schedule.
+pub(super) fn register_remote_voxel_grid(add: On<Add<ReplicateVoxels>>, source: Res<ClientChunkSource>) {
+	source.state.remote_grids.lock().unwrap().insert(add.entity);
 }

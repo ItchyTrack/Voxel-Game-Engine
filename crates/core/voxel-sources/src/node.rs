@@ -1,223 +1,196 @@
-use std::{collections::HashMap, sync::Arc};
-
-use bevy::prelude::*;
-use bile_data::{DataDirtier, DataPasser, DataProducingNode, DirtyState, Request};
-use bile_math::NonZeroRegion;
-use bile_tiles::TileIndex;
-use tile_data::{VoxelRegionResult, chunk_aligned};
-use voxel_data::grid::GridId;
-
-use crate::{
-	ChunkEditInterest, ChunkEditInterestChanged, RequestId, SourceManager, SourceResult, SourceResultData,
-	data::{VoxelData, VoxelPresence, VoxelRequest},
-	edit::{GridEditIdManager, GridEditMessage},
+use std::{
+	collections::{HashMap, HashSet},
+	sync::Arc,
 };
 
-enum NodeEvent<P> {
-	Request(P),
-	Drop(P),
+use bevy::prelude::*;
+use bile_data::{
+	DirtyState, Request, StateTick,
+	cancel_range::in_cancel_range,
+	streaming::{api::StreamId, gather},
+};
+use bile_math::NonZeroRegion;
+use bile_tiles::TileIndex;
+use crossbeam_channel::{Receiver, Sender};
+use voxel_data::grid::GridId;
+use voxel_tasks::CancellationToken;
+
+use crate::{
+	PresenceSink, SourceId, SourceRequest, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSink,
+	VoxelSource, VoxelSourceChanged, source::SourceMessage,
+};
+
+struct VoxelStream {
+	request: VoxelRequest,
+	allowed_tick: DirtyState,
+	cancellation: CancellationToken,
+	// Older than up to date when the voxels changed after the request
+	dirty_state: DirtyState,
+	finished: bool,
 }
 
-#[derive(Default)]
-struct VoxelLoad {
-	in_flight: Option<RequestId>,
-	results: Vec<VoxelRegionResult>,
+/// The Bile node of a [`VoxelSource`]. It produces the source's part of [`VoxelData`] and [`VoxelPresence`].
+#[derive(Component)]
+pub struct VoxelSourceNode<S: VoxelSource> {
+	id: SourceId,
+	source: S,
+	ownership: VoxelOwnership,
+	sender: Sender<SourceMessage>,
+	receiver: Receiver<SourceMessage>,
+	streams: HashMap<StreamId, VoxelStream>,
+	by_params: HashMap<VoxelRequest, HashSet<StreamId>>,
+	// Every request the source was asked for and that was not cancelled, finished or not
+	requests: HashMap<GridId, TileIndex<VoxelRequest>>,
+	presence: HashMap<StreamId, (GridId, DirtyState)>,
 }
 
-#[derive(Default)]
-struct PresenceLoad {
-	in_flight: Option<RequestId>,
-	regions: Vec<NonZeroRegion>,
-}
-
-/// The single Bile node that provides [`VoxelData`] and [`VoxelPresence`]. Requests fan out to every
-/// registered [`crate::ChunkSource`] through the [`SourceManager`].
-#[derive(Component, Default)]
-pub struct VoxelSourceNode {
-	voxel_events: Vec<NodeEvent<VoxelRequest>>,
-	presence_events: Vec<NodeEvent<GridId>>,
-	loads: HashMap<VoxelRequest, VoxelLoad>,
-	loads_by_request: HashMap<RequestId, VoxelRequest>,
-	loads_by_grid: HashMap<GridId, TileIndex<VoxelRequest>>,
-	presence: HashMap<GridId, PresenceLoad>,
-	presence_by_request: HashMap<RequestId, GridId>,
-	edit_interest: HashMap<GridId, ChunkEditInterest>,
-	queued_edit_interest: Vec<ChunkEditInterestChanged>,
-}
-
-impl DataProducingNode<VoxelData> for VoxelSourceNode {
-	fn cost(&self, _request: &Request<VoxelData>) -> Option<f32> { Some(1.0) }
-
-	fn request(&mut self, request: Request<VoxelData>) {
-		self.voxel_events.push(NodeEvent::Request(request.params));
-	}
-
-	fn drop(&mut self, params: &VoxelRequest) {
-		self.voxel_events.push(NodeEvent::Drop(*params));
-	}
-}
-
-impl DataProducingNode<VoxelPresence> for VoxelSourceNode {
-	fn cost(&self, _request: &Request<VoxelPresence>) -> Option<f32> { Some(1.0) }
-
-	fn request(&mut self, request: Request<VoxelPresence>) {
-		self.presence_events.push(NodeEvent::Request(request.params));
-	}
-
-	fn drop(&mut self, grid: &GridId) {
-		self.presence_events.push(NodeEvent::Drop(*grid));
-	}
-}
-
-impl VoxelSourceNode {
-	pub fn edit_interest(&self, grid: GridId) -> Option<&ChunkEditInterest> {
-		self.edit_interest.get(&grid)
-	}
-
-	fn fetch(&mut self, request: VoxelRequest, sources: &mut SourceManager, grids: &Query<&GridEditIdManager>) {
-		let generation = grids.get(request.grid).map(|ids| ids.latest_generation()).unwrap_or_default();
-		let request_id = sources.request_voxels(request.grid, request.area, request.lod, request.voxel_type, generation);
-		self.loads_by_request.insert(request_id, request);
-		let load = self.loads.get_mut(&request).expect("fetched voxels for an untracked request");
-		load.results.clear();
-		if let Some(old) = load.in_flight.replace(request_id) {
-			self.loads_by_request.remove(&old);
-			sources.cancel_voxels(old);
+impl<S: VoxelSource> VoxelSourceNode<S> {
+	pub(crate) fn new(id: SourceId, source: S, ownership: VoxelOwnership) -> Self {
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		Self {
+			id,
+			source,
+			ownership,
+			sender,
+			receiver,
+			streams: HashMap::new(),
+			by_params: HashMap::new(),
+			requests: HashMap::new(),
+			presence: HashMap::new(),
 		}
 	}
 
-	fn start_voxel_load(&mut self, request: VoxelRequest) {
-		self.loads.insert(request, VoxelLoad::default());
-		self.loads_by_grid.entry(request.grid).or_default().insert(request);
-		self.edit_interest.entry(request.grid).or_default().retain(request.area);
-		self.queued_edit_interest.push(ChunkEditInterestChanged { grid: request.grid, region: request.area, interested: true });
+	pub fn id(&self) -> SourceId { self.id }
+
+	pub fn source(&self) -> &S { &self.source }
+
+	pub fn source_mut(&mut self) -> &mut S { &mut self.source }
+
+	/// The requests the source was asked for that overlap the region and were not cancelled.
+	pub fn requests_overlapping(&self, grid: GridId, region: NonZeroRegion) -> Vec<VoxelRequest> {
+		let mut requests = Vec::new();
+		if let Some(index) = self.requests.get(&grid) {
+			index.for_each_overlapping(region, |request| requests.push(request));
+		}
+		requests
 	}
 
-	fn stop_voxel_load(&mut self, request: VoxelRequest, sources: &mut SourceManager) {
-		let Some(load) = self.loads.remove(&request) else { return };
-		if let Some(request_id) = load.in_flight {
-			self.loads_by_request.remove(&request_id);
-			sources.cancel_voxels(request_id);
-		}
-		if let Some(index) = self.loads_by_grid.get_mut(&request.grid) {
-			index.remove(request);
-			if index.is_empty() { self.loads_by_grid.remove(&request.grid); }
-		}
-		if let Some(interest) = self.edit_interest.get_mut(&request.grid) && interest.release(request.area) {
-			self.queued_edit_interest.push(ChunkEditInterestChanged { grid: request.grid, region: request.area, interested: false });
-		}
-	}
-}
-
-pub(crate) fn process_voxel_requests(
-	node: Single<&mut VoxelSourceNode>,
-	mut sources: ResMut<SourceManager>,
-	grids: Query<&GridEditIdManager>,
-) {
-	let node = node.into_inner().into_inner();
-	for event in std::mem::take(&mut node.voxel_events) {
-		match event {
-			NodeEvent::Request(request) => {
-				match node.loads.get(&request) {
-					Some(load) if load.in_flight.is_some() => continue,
-					Some(_) => {}
-					None => node.start_voxel_load(request),
-				}
-				node.fetch(request, &mut sources, &grids);
-			}
-			NodeEvent::Drop(request) => node.stop_voxel_load(request, &mut sources),
-		}
-	}
-	for event in std::mem::take(&mut node.presence_events) {
-		match event {
-			NodeEvent::Request(grid) => {
-				let load = node.presence.entry(grid).or_default();
-				if load.in_flight.is_some() { continue; }
-				load.regions.clear();
-				let request_id = sources.request_presence(grid);
-				load.in_flight = Some(request_id);
-				node.presence_by_request.insert(request_id, grid);
-			}
-			NodeEvent::Drop(grid) => {
-				let Some(load) = node.presence.remove(&grid) else { continue };
-				if let Some(request_id) = load.in_flight {
-					node.presence_by_request.remove(&request_id);
-					sources.cancel_presence(request_id);
-				}
+	/// The streams that are still running for the region pass data that is older than `tick`.
+	fn dirty_running(&mut self, grid: GridId, region: NonZeroRegion, tick: u64) {
+		for request in self.requests_overlapping(grid, region) {
+			for stream in self.by_params.get(&request).into_iter().flatten() {
+				let Some(stream) = self.streams.get_mut(stream) else { continue };
+				if stream.finished { continue; }
+				stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
 			}
 		}
 	}
-}
 
-/// Edited voxels are fetched again when they are still loading, and dirtied for their consumers otherwise.
-pub(crate) fn dirty_edited_voxels(
-	node: Single<&mut VoxelSourceNode>,
-	mut edits: MessageReader<GridEditMessage>,
-	mut sources: ResMut<SourceManager>,
-	grids: Query<&GridEditIdManager>,
-	mut dirtier: DataDirtier<VoxelData>,
-) {
-	let node = node.into_inner().into_inner();
-	for edit in edits.read() {
-		let Some(index) = node.loads_by_grid.get(&edit.grid_id()) else { continue };
-		let mut touched = Vec::new();
-		index.for_each_overlapping(chunk_aligned(edit.edit().affected_region()), |request| touched.push(request));
-		for request in touched {
-			if node.loads[&request].in_flight.is_some() {
-				node.fetch(request, &mut sources, &grids);
-			} else {
-				dirtier.mark_dirty(&request);
-			}
+	fn remove_stream(&mut self, stream_id: StreamId) {
+		let Some(stream) = self.streams.remove(&stream_id) else { return };
+		stream.cancellation.cancel();
+		let Some(streams) = self.by_params.get_mut(&stream.request) else { return };
+		streams.remove(&stream_id);
+		if !streams.is_empty() { return; }
+		self.by_params.remove(&stream.request);
+		if let Some(index) = self.requests.get_mut(&stream.request.grid) {
+			index.remove(stream.request);
+			if index.is_empty() { self.requests.remove(&stream.request.grid); }
 		}
 	}
 }
 
-pub(crate) fn receive_voxel_results(
-	node: Single<(Entity, &mut VoxelSourceNode)>,
-	mut results: MessageReader<SourceResult>,
-	mut voxel_passer: DataPasser<VoxelData>,
-	mut presence_passer: DataPasser<VoxelPresence>,
+impl<S: VoxelSource> gather::ProducingNodeAPI<VoxelData> for VoxelSourceNode<S> {
+	fn cost(&self, request: &Request<VoxelData>) -> Option<f32> {
+		self.source.serves(request.params.grid).then_some(1.0)
+	}
+
+	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
+		let params = request.params;
+		let cancellation = CancellationToken::new();
+		self.streams.insert(stream_id, VoxelStream {
+			request: params,
+			allowed_tick: request.allowed_tick,
+			cancellation: cancellation.clone(),
+			dirty_state: DirtyState::UpToDate,
+			finished: false,
+		});
+		self.by_params.entry(params).or_default().insert(stream_id);
+		self.requests.entry(params.grid).or_default().insert(params);
+
+		// The ownership of this moment decides what the source passes
+		let owned_chunks = self.ownership.owned_chunks(self.id, S::OWNS_BY_DEFAULT, params.grid, params.area);
+		// Dropping the sink finishes the stream, so a source that owns nothing finishes right away
+		let sink = VoxelSink::new(stream_id, self.sender.clone());
+		if owned_chunks.is_empty() { return; }
+		self.source.request_voxels(SourceRequest { request: params, owned_chunks, cancellation }, sink);
+	}
+
+	fn cancel(&mut self, params: &VoxelRequest, latest: DirtyState, oldest: Option<u64>) {
+		let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
+			.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+			.copied()
+			.collect();
+		for stream in cancelled {
+			self.remove_stream(stream);
+		}
+	}
+}
+
+impl<S: VoxelSource> gather::ProducingNodeAPI<VoxelPresence> for VoxelSourceNode<S> {
+	fn cost(&self, request: &Request<VoxelPresence>) -> Option<f32> {
+		self.source.serves(request.params).then_some(1.0)
+	}
+
+	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
+		self.presence.insert(stream_id, (request.params, request.allowed_tick));
+		self.source.request_presence(request.params, PresenceSink::new(stream_id, self.sender.clone()));
+	}
+
+	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
+		self.presence.retain(|_, (stream_grid, allowed_tick)| *stream_grid != *grid || !in_cancel_range(*allowed_tick, latest, oldest));
+	}
+}
+
+/// Passes what the source streamed on to Bile.
+pub(crate) fn pass_source_data<S: VoxelSource>(
+	node: Single<(Entity, &mut VoxelSourceNode<S>)>,
+	mut changes: MessageReader<VoxelSourceChanged>,
+	state_tick: Res<StateTick>,
+	mut voxels: gather::DataPasser<VoxelData>,
+	mut presence: gather::DataPasser<VoxelPresence>,
 ) {
 	let (entity, node) = node.into_inner();
 	let node = node.into_inner();
-	for result in results.read() {
-		match &result.data {
-			SourceResultData::Voxels { region, lod, voxels, .. } => {
-				let Some(request) = node.loads_by_request.get(&result.request_id) else { continue };
-				let load = node.loads.get_mut(request).expect("routed voxel request lost its load");
-				load.results.push(VoxelRegionResult { area: *region, lod: *lod, voxels: voxels.clone() });
+	for change in changes.read() {
+		let affected = match change.source {
+			Some(source) => source == node.id,
+			None => S::OWNS_BY_DEFAULT,
+		};
+		if affected {
+			node.dirty_running(change.grid, change.region, state_tick.current_tick());
+		}
+	}
+
+	for message in node.receiver.clone().try_iter() {
+		match message {
+			SourceMessage::Voxels(stream_id, result) => {
+				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
+				voxels.push(entity, stream_id, &stream.request, stream.dirty_state, Arc::new(result));
 			}
-			SourceResultData::VoxelsLoaded { .. } => {
-				let Some(request) = node.loads_by_request.remove(&result.request_id) else { continue };
-				let load = node.loads.get_mut(&request).expect("routed voxel request lost its load");
-				load.in_flight = None;
-				let regions = Arc::new(std::mem::take(&mut load.results));
-				voxel_passer.pass_data(entity, &request, DirtyState::UpToDate, regions);
+			SourceMessage::VoxelsFinished(stream_id) => {
+				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
+				stream.finished = true;
+				voxels.finish(entity, stream_id, &stream.request);
 			}
-			SourceResultData::Presence { grid, region } => {
-				let Some(&expected) = node.presence_by_request.get(&result.request_id) else { continue };
-				if expected != *grid {
-					warn!(request_id=?result.request_id, ?expected, actual=?grid, "ignoring mismatched source presence payload");
-					continue;
-				}
-				node.presence.get_mut(grid).expect("routed presence request lost its load").regions.push(*region);
+			SourceMessage::Presence(stream_id, region) => {
+				let Some(&(grid, _)) = node.presence.get(&stream_id) else { continue };
+				presence.push(entity, stream_id, &grid, DirtyState::UpToDate, region);
 			}
-			SourceResultData::PresenceLoaded => {
-				let Some(grid) = node.presence_by_request.remove(&result.request_id) else { continue };
-				let load = node.presence.get_mut(&grid).expect("routed presence request lost its load");
-				load.in_flight = None;
-				let regions = Arc::new(std::mem::take(&mut load.regions));
-				presence_passer.pass_data(entity, &grid, DirtyState::UpToDate, regions);
+			SourceMessage::PresenceFinished(stream_id) => {
+				let Some((grid, _)) = node.presence.remove(&stream_id) else { continue };
+				presence.finish(entity, stream_id, &grid);
 			}
 		}
 	}
-}
-
-pub(crate) fn publish_edit_interest_changes(
-	node: Single<&mut VoxelSourceNode>,
-	mut events: MessageWriter<ChunkEditInterestChanged>,
-) {
-	let mut node = node.into_inner();
-	if node.queued_edit_interest.is_empty() { return; }
-	events.write_batch(std::mem::take(&mut node.queued_edit_interest));
 }

@@ -3,16 +3,15 @@ use std::time::Duration;
 
 use bevy::{log::warn, math::IVec3};
 use bile_math::NonZeroRegion;
-use voxel_data::{compressed_voxels::CompressedVoxels, grid::GridId, voxels::{VoxelTypeId, Voxels}};
+use voxel_data::{compressed_voxels::CompressedVoxels, voxels::Voxels};
 use tile_data::{CHUNK_SIZE, chunk_origin};
-use voxel_sources::{RequestId, SourceHandle, edit::GridGeneration};
+use voxel_sources::{VoxelRequest, VoxelSink};
 use voxel_tasks::CancellationToken;
 
 use super::super::{
 	VoxelLoadCancel,
 	VoxelLoadManifest,
 	VoxelLoadPayload,
-	VoxelLoadReceived,
 	VoxelLoadRequest,
 	VoxelLoadRetry,
 	VoxelPayloadIndex,
@@ -35,9 +34,8 @@ enum PendingPayloads {
 	},
 }
 
-#[derive(Clone, Debug)]
 struct PendingVoxels {
-	request_id: RequestId,
+	sink: VoxelSink,
 	key: VoxelRequestKey,
 	cancellation: CancellationToken,
 	accepted_chunks: HashSet<IVec3>,
@@ -48,10 +46,11 @@ struct PendingVoxels {
 pub(crate) struct ClientLoadRegistry {
 	ids: NetworkRequestIdAllocator,
 	pending: HashMap<NetworkRequestId, PendingVoxels>,
+	// Loaded requests stay on the server until they are cancelled here, the server passes their edits on
+	loaded: HashMap<NetworkRequestId, CancellationToken>,
 	requests: VecDeque<VoxelLoadRequest>,
 	cancellations: VecDeque<VoxelLoadCancel>,
 	retries: VecDeque<VoxelLoadRetry>,
-	received: VecDeque<VoxelLoadReceived>,
 }
 
 fn filter_accepted_chunks(
@@ -74,21 +73,17 @@ fn filter_accepted_chunks(
 impl ClientLoadRegistry {
 	pub(crate) fn request_voxels(
 		&mut self,
-		request_id: RequestId,
-		cancellation: &CancellationToken,
-		grid: GridId,
-		region: NonZeroRegion,
-		lod: u8,
-		voxel_type: Option<VoxelTypeId>,
-		generation: GridGeneration,
+		sink: VoxelSink,
+		cancellation: CancellationToken,
+		request: VoxelRequest,
 		accepted_chunks: HashSet<IVec3>,
 	) {
 		let id = self.ids.allocate();
-		let key = VoxelRequestKey { grid, region, lod, voxel_type, generation };
+		let key = VoxelRequestKey { grid: request.grid, region: request.area, lod: request.lod, voxel_type: request.voxel_type };
 		self.pending.insert(id, PendingVoxels {
-			request_id,
+			sink,
 			key,
-			cancellation: cancellation.clone(),
+			cancellation,
 			accepted_chunks,
 			payloads: PendingPayloads::AwaitingManifest { payloads: HashMap::new() },
 		});
@@ -101,6 +96,13 @@ impl ClientLoadRegistry {
 			.collect();
 		for id in cancelled {
 			self.cancel(id);
+		}
+		let unloaded: Vec<_> = self.loaded.iter()
+			.filter_map(|(&id, cancellation)| cancellation.is_cancelled().then_some(id))
+			.collect();
+		for id in unloaded {
+			self.loaded.remove(&id);
+			self.cancellations.push_back(VoxelLoadCancel { id });
 		}
 	}
 
@@ -121,8 +123,7 @@ impl ClientLoadRegistry {
 
 	pub(crate) fn receive_payload(
 		&mut self,
-		handle: &SourceHandle,
-		from: &impl std::fmt::Debug,
+				from: &impl std::fmt::Debug,
 		payload: &VoxelLoadPayload,
 	) {
 		let Some(pending) = self.pending.get_mut(&payload.id) else { return };
@@ -134,15 +135,14 @@ impl ClientLoadRegistry {
 			payloads.entry(payload.index).or_insert_with(|| payload.voxels.clone());
 			return;
 		}
-		if self.process_payload(handle, from, payload.id, payload.index, &payload.voxels) {
-			self.finish(handle, payload.id);
+		if self.process_payload(from, payload.id, payload.index, &payload.voxels) {
+			self.finish(payload.id);
 		}
 	}
 
 	pub(crate) fn receive_manifest(
 		&mut self,
-		handle: &SourceHandle,
-		from: &impl std::fmt::Debug,
+				from: &impl std::fmt::Debug,
 		manifest: &VoxelLoadManifest,
 		now: Duration,
 	) {
@@ -175,24 +175,22 @@ impl ClientLoadRegistry {
 		};
 
 		for (index, voxels) in early_payloads {
-			self.process_payload(handle, from, manifest.id, index, &voxels);
+			self.process_payload(from, manifest.id, index, &voxels);
 		}
 		if self.pending.get(&manifest.id).is_some_and(|pending| {
 			matches!(&pending.payloads, PendingPayloads::Receiving { received, .. } if received.iter().all(|received| *received))
 		}) {
-			self.finish(handle, manifest.id);
+			self.finish(manifest.id);
 		}
 	}
 
 	pub(crate) fn pop_request(&mut self) -> Option<VoxelLoadRequest> { self.requests.pop_front() }
 	pub(crate) fn pop_cancellation(&mut self) -> Option<VoxelLoadCancel> { self.cancellations.pop_front() }
 	pub(crate) fn pop_retry(&mut self) -> Option<VoxelLoadRetry> { self.retries.pop_front() }
-	pub(crate) fn pop_received(&mut self) -> Option<VoxelLoadReceived> { self.received.pop_front() }
 
 	fn process_payload(
 		&mut self,
-		handle: &SourceHandle,
-		from: &impl std::fmt::Debug,
+				from: &impl std::fmt::Debug,
 		id: NetworkRequestId,
 		index: VoxelPayloadIndex,
 		compressed: &CompressedVoxels,
@@ -218,23 +216,16 @@ impl ClientLoadRegistry {
 		};
 		*received_flag = true;
 		if let Some(voxels) = filter_accepted_chunks(&pending.accepted_chunks, metadata.region, metadata.lod, voxels) {
-			handle.voxels(
-				pending.request_id,
-				pending.key.grid,
-				metadata.region,
-				metadata.lod,
-				pending.key.generation,
-				voxels,
-			);
+			pending.sink.voxels(metadata.region, metadata.lod, voxels);
 		}
 		received.iter().all(|received| *received)
 	}
 
-	fn finish(&mut self, handle: &SourceHandle, id: NetworkRequestId) {
+	// Dropping the sink finishes the stream
+	fn finish(&mut self, id: NetworkRequestId) {
 		let Some(pending) = self.pending.remove(&id) else { return };
 		self.retries.retain(|retry| retry.id != id);
-		handle.voxels_loaded(pending.request_id, pending.key.generation);
-		self.received.push_back(VoxelLoadReceived { id });
+		self.loaded.insert(id, pending.cancellation);
 	}
 
 	fn cancel(&mut self, id: NetworkRequestId) {

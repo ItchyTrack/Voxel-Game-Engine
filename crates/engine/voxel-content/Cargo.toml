@@ -8,6 +8,7 @@ bevy = { workspace = true }
 bytemuck = { workspace = true }
 dot_vox = "5.2.0"
 bile-math = { workspace = true }
+bile-data = { workspace = true }
 voxel-tasks = { workspace = true }
 voxel-trees = { workspace = true }
 voxel-data = { workspace = true }

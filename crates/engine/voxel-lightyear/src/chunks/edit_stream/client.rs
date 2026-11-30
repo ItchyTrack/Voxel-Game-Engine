@@ -1,14 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 
 use bevy::prelude::*;
-use lightyear::prelude::{Client, EventSender, RemoteEvent};
+use lightyear::prelude::RemoteEvent;
 use voxel_content::grid_store::GridStoreEditApi;
 use voxel_data::grid::GridId;
 use voxel_sources::edit::{GridEdit, GridEditId};
-use voxel_sources::ChunkEditInterestChanged;
 
-use super::{EditInterest, RemoteGridEdit};
-use crate::chunks::ClientToServerChannel;
+use super::RemoteGridEdit;
 
 struct PendingGridEdit {
 	edit_id: GridEditId,
@@ -24,20 +22,6 @@ struct ClientGridEdits {
 #[derive(Resource, Default)]
 pub(super) struct ClientEditStreams {
 	grids: HashMap<GridId, ClientGridEdits>,
-}
-
-pub(super) fn flush_interest(
-	mut interests: MessageReader<ChunkEditInterestChanged>,
-	mut senders: Query<&mut EventSender<EditInterest>, With<Client>>,
-) {
-	let Ok(mut sender) = senders.single_mut() else { return };
-	for interest in interests.read().copied() {
-		sender.trigger::<ClientToServerChannel>(EditInterest {
-			grid: interest.grid,
-			region: interest.region,
-			interested: interest.interested,
-		});
-	}
 }
 
 pub(super) fn receive_edit(

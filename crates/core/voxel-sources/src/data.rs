@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use bevy::{ecs::system::SystemParam, prelude::*};
-use bile_data::{DataRequester, DataType, DirtyState, Request};
+use bile_data::DataType;
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndexKey;
 use tile_data::VoxelRegionResult;
 use voxel_data::{grid::GridId, voxels::VoxelTypeId};
+
+use crate::edit::VoxelEdit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VoxelRequest {
@@ -19,52 +20,25 @@ impl TileIndexKey for VoxelRequest {
 	fn region(self) -> NonZeroRegion { self.area }
 }
 
-/// Every voxel region the sources returned for a [`VoxelRequest`]. Empty when no source owns the area.
-pub type VoxelRegions = Arc<Vec<VoxelRegionResult>>;
+/// One voxel region a source streamed for a [`VoxelRequest`].
+pub type VoxelRegion = Arc<VoxelRegionResult>;
 
+/// The voxels of a region, gathered from every source of its grid. Each source streams the parts it owns.
+/// Edits are passed to the consumers as diffs.
 pub struct VoxelData;
 
 impl DataType for VoxelData {
 	type Params = VoxelRequest;
-	type Data = VoxelRegions;
+	type Data = VoxelRegion;
+	type Diff = VoxelEdit;
 }
 
-/// Every region the sources reported as present for a grid.
-pub type PresenceRegions = Arc<Vec<NonZeroRegion>>;
-
+/// The regions where a grid has voxels, gathered from every source of the grid. An edit's diff is the region it
+/// touched, which may grow the presence.
 pub struct VoxelPresence;
 
 impl DataType for VoxelPresence {
 	type Params = GridId;
-	type Data = PresenceRegions;
-}
-
-#[derive(SystemParam)]
-pub struct VoxelRequester<'w, 's> {
-	requester: DataRequester<'w, 's, VoxelData>,
-}
-
-impl<'w, 's> VoxelRequester<'w, 's> {
-	pub fn request(&mut self, request: VoxelRequest, requester_node: Entity) -> Option<VoxelRegions> {
-		self.requester.request(Request::new(request, DirtyState::UpToDate), requester_node)
-	}
-
-	pub fn cancel(&mut self, request: &VoxelRequest, requester_node: Entity) {
-		self.requester.cancel(request, requester_node);
-	}
-}
-
-#[derive(SystemParam)]
-pub struct PresenceRequester<'w, 's> {
-	requester: DataRequester<'w, 's, VoxelPresence>,
-}
-
-impl<'w, 's> PresenceRequester<'w, 's> {
-	pub fn request(&mut self, grid: GridId, requester_node: Entity) -> Option<PresenceRegions> {
-		self.requester.request(Request::new(grid, DirtyState::UpToDate), requester_node)
-	}
-
-	pub fn cancel(&mut self, grid: GridId, requester_node: Entity) {
-		self.requester.cancel(&grid, requester_node);
-	}
+	type Data = NonZeroRegion;
+	type Diff = NonZeroRegion;
 }
