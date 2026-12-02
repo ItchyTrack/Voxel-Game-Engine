@@ -6,7 +6,6 @@ edition = "2024"
 [features]
 default = []
 tracy = ["tracy-client/enable"]
-gpu_profiling = []
 
 [dependencies]
 bevy = { version = "0.20.0", default-features = false, features = ["bevy_log", "multi_threaded"] }

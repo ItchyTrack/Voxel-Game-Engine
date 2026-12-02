@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use bevy::{math::{IVec3, Quat, UVec3, Vec3}, prelude::Component};
+use rustc_hash::FxHashMap;
 use voxel_data::{
 	compressed_voxels::CompressedVoxels,
 	grid::GridId,
@@ -30,13 +30,13 @@ pub trait VoxMaterialVoxel: VoxelType {
 /// Serves the voxels of `.vox` files to the grids with a [`VoxFileGrid`] of the same voxel type.
 pub struct VoxFileSource<T: VoxMaterialVoxel> {
 	inner: Arc<VoxFileSourceInner<T>>,
-	masses: HashMap<GridId, (GridBinding, MassProperties)>,
+	masses: FxHashMap<GridId, (GridBinding, MassProperties)>,
 }
 
 struct VoxFileSourceInner<T: VoxMaterialVoxel> {
 	_voxel_type: PhantomData<T>,
-	bindings: RwLock<HashMap<GridId, GridBinding>>,
-	files: RwLock<HashMap<PathBuf, FileCache>>,
+	bindings: RwLock<FxHashMap<GridId, GridBinding>>,
+	files: RwLock<FxHashMap<PathBuf, FileCache>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -64,7 +64,7 @@ impl<T: VoxMaterialVoxel> Clone for VoxFileGrid<T> {
 
 #[derive(Default)]
 struct FileCache {
-	chunks: HashMap<IVec3, CompressedVoxels>,
+	chunks: FxHashMap<IVec3, CompressedVoxels>,
 	available_area: Option<NonZeroRegion>,
 	load_attempted: bool,
 	load_failed: bool,
@@ -75,10 +75,10 @@ impl<T: VoxMaterialVoxel> VoxFileSource<T> {
 		Self {
 			inner: Arc::new(VoxFileSourceInner {
 				_voxel_type: PhantomData,
-				bindings: RwLock::new(HashMap::new()),
-				files: RwLock::new(HashMap::new()),
+				bindings: RwLock::new(FxHashMap::default()),
+				files: RwLock::new(FxHashMap::default()),
 			}),
-			masses: HashMap::new(),
+			masses: FxHashMap::default(),
 		}
 	}
 }
@@ -113,7 +113,7 @@ impl<T: VoxMaterialVoxel> VoxFileSourceInner<T> {
 			flip: IVec3,
 		}
 
-		let mut chunk_points: HashMap<IVec3, Vec<(UVec3, T)>> = HashMap::new();
+		let mut chunk_points: FxHashMap<IVec3, Vec<(UVec3, T)>> = FxHashMap::default();
 		let mut current_chunk: Option<IVec3> = None;
 		let mut current_points = Vec::new();
 		let mut touched_bounds: Option<(IVec3, IVec3)> = None;
@@ -124,7 +124,7 @@ impl<T: VoxMaterialVoxel> VoxFileSourceInner<T> {
 		})];
 		while let Some((scene_id, pose)) = stack.pop() {
 			let flush_current_chunk = |
-				chunk_points: &mut HashMap<IVec3, Vec<(UVec3, T)>>,
+				chunk_points: &mut FxHashMap<IVec3, Vec<(UVec3, T)>>,
 				current_chunk: &mut Option<IVec3>,
 				current_points: &mut Vec<(UVec3, T)>
 			| {
@@ -360,12 +360,12 @@ mod tests {
 		for chunk in sample_chunks {
 			let raw = source.inner.source_chunk(&path, chunk).expect("raw chunk");
 			let translated = source.inner.translated_chunk(&binding, chunk).expect("translated chunk");
-			let raw_voxels: std::collections::HashMap<_, _> = raw
+			let raw_voxels: FxHashMap<_, _> = raw
 				.grid_tree()
 				.iter()
 				.map(|(pos, _size, voxel)| (pos, voxel))
 				.collect();
-			let translated_voxels: std::collections::HashMap<_, _> = translated
+			let translated_voxels: FxHashMap<_, _> = translated
 				.grid_tree()
 				.iter()
 				.map(|(pos, _size, voxel)| (pos, voxel))

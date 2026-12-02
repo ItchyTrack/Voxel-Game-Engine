@@ -1,7 +1,4 @@
-use std::{
-	collections::{HashMap, HashSet},
-	sync::Arc,
-};
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use bile_data::{
@@ -12,6 +9,7 @@ use bile_data::{
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
+use rustc_hash::{FxHashMap, FxHashSet};
 use voxel_data::grid::GridId;
 use voxel_tasks::CancellationToken;
 
@@ -37,11 +35,11 @@ pub struct VoxelSourceNode<S: VoxelSource> {
 	ownership: VoxelOwnership,
 	sender: Sender<SourceMessage>,
 	receiver: Receiver<SourceMessage>,
-	streams: HashMap<StreamId, VoxelStream>,
-	by_params: HashMap<VoxelRequest, HashSet<StreamId>>,
+	streams: FxHashMap<StreamId, VoxelStream>,
+	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	// Every request the source was asked for and that was not cancelled, finished or not
-	requests: HashMap<GridId, TileIndex<VoxelRequest>>,
-	presence: HashMap<StreamId, (GridId, DirtyState)>,
+	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
+	presence: FxHashMap<StreamId, (GridId, DirtyState)>,
 }
 
 impl<S: VoxelSource> VoxelSourceNode<S> {
@@ -53,10 +51,10 @@ impl<S: VoxelSource> VoxelSourceNode<S> {
 			ownership,
 			sender,
 			receiver,
-			streams: HashMap::new(),
-			by_params: HashMap::new(),
-			requests: HashMap::new(),
-			presence: HashMap::new(),
+			streams: FxHashMap::default(),
+			by_params: FxHashMap::default(),
+			requests: FxHashMap::default(),
+			presence: FxHashMap::default(),
 		}
 	}
 

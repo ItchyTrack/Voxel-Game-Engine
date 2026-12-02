@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = []
-gpu_profiling = []
+tracy = ["tracy-client/enable"]
 shader_hot_reload = ["bevy/embedded_watcher"]
 
 [dependencies]

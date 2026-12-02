@@ -6,7 +6,6 @@ edition = "2024"
 [features]
 default = []
 tracy = ["tracy-client/enable"]
-gpu_profiling = []
 
 [dependencies]
 bevy = { workspace = true }

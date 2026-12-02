@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy::{math::{IVec2, IVec3, Vec3}, prelude::Component};
 
+use rustc_hash::FxHashMap;
 use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
 use voxel_trees::sdf::Sdf;
 use voxel_sources::{GridBoundSource, PresenceSink, SourceRequest, VoxelSink, VoxelSource};
@@ -41,7 +41,7 @@ impl Default for SdfSourceOptions {
 /// Generates the voxels of the grids with an [`SdfGrid`].
 #[derive(Default)]
 pub struct SdfSource {
-	bindings: HashMap<GridId, SdfGrid>,
+	bindings: FxHashMap<GridId, SdfGrid>,
 }
 
 /// The SDF a grid's voxels are generated from.

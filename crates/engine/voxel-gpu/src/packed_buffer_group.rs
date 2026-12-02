@@ -1,6 +1,7 @@
-use std::{collections::HashMap, sync::{Arc, mpsc::{self, Receiver, Sender}}};
+use std::sync::{Arc, mpsc::{self, Receiver, Sender}};
 
 use bevy::render::renderer::{RenderDevice, RenderQueue};
+use rustc_hash::FxHashMap;
 use crate::wgpu_wrapper::WgpuWrapper;
 use orderly_allocator::{Allocation, Allocator};
 
@@ -62,7 +63,7 @@ struct PackedBuffer {
 	buffer: PackedBufferGroupBuffer,
 	capacity: u64,
 	allocator: Allocator,
-	held: HashMap<u64, HeldBuffer>,
+	held: FxHashMap<u64, HeldBuffer>,
 }
 
 impl PackedBuffer {
@@ -73,7 +74,7 @@ impl PackedBuffer {
 			usage,
 			mapped_at_creation: false,
 		}));
-		Self { buffer, capacity, allocator: Allocator::new(capacity as u32), held: HashMap::new() }
+		Self { buffer, capacity, allocator: Allocator::new(capacity as u32), held: FxHashMap::default() }
 	}
 
 	fn allocate(&mut self, size: u32, alignment: u32, allocation_id: u64) -> Option<Allocation> {
