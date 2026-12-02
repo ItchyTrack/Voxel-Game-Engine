@@ -1,6 +1,7 @@
-use std::{collections::HashMap, sync::{Arc, RwLock}};
+use std::sync::{Arc, RwLock};
 
 use bevy::prelude::Resource;
+use rustc_hash::FxHashMap;
 use voxel_data::voxels::{VoxelTypeId, Voxels};
 
 use bile_math::NonZeroRegion;
@@ -15,7 +16,7 @@ pub trait TileVoxelReducer: Send + Sync + 'static {
 
 #[derive(Resource, Clone, Default)]
 pub struct TileVoxelReducerRegistry {
-	reducers: Arc<RwLock<HashMap<(VoxelTypeId, VoxelTypeId), Arc<dyn TileVoxelReducer>>>>,
+	reducers: Arc<RwLock<FxHashMap<(VoxelTypeId, VoxelTypeId), Arc<dyn TileVoxelReducer>>>>,
 }
 
 impl TileVoxelReducerRegistry {

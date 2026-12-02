@@ -1,6 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use bevy::math::{IVec3, UVec3};
+use rustc_hash::FxHashMap;
 use tile_data::{CHUNK_SIZE, chunk_origin};
 use bile_math::NonZeroRegion;
 use voxel_data::{
@@ -77,7 +78,7 @@ pub(crate) struct ServingRequest {
 
 #[derive(Default)]
 pub struct GridStore {
-	chunks: HashMap<IVec3, StoredChunk>,
+	chunks: FxHashMap<IVec3, StoredChunk>,
 	waiting_requests: Vec<ServingRequest>,
 }
 

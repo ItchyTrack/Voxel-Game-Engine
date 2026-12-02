@@ -1,10 +1,8 @@
-use std::{
-	collections::HashMap,
-	sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 
 use bevy::prelude::*;
 use bile_math::NonZeroRegion;
+use rustc_hash::FxHashMap;
 use tile_data::chunks_in;
 use voxel_data::grid::GridId;
 
@@ -21,7 +19,7 @@ pub struct SourceId(pub(crate) usize);
 /// ownership of the moment it was made.
 #[derive(Resource, Clone, Default)]
 pub struct VoxelOwnership {
-	grids: Arc<RwLock<HashMap<GridId, HashMap<IVec3, SourceId>>>>,
+	grids: Arc<RwLock<FxHashMap<GridId, FxHashMap<IVec3, SourceId>>>>,
 }
 
 impl VoxelOwnership {

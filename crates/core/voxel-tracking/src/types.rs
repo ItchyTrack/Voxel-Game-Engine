@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use bevy::prelude::*;
 
+use rustc_hash::FxHashMap;
 use voxel_data::grid::GridId;
-use bile_math::NonZeroRegion;
 use voxel_trees::{grid_tree::U32Cell, signed_grid_tree::SignedGridTree};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -11,7 +10,7 @@ pub struct TrackedVoxelId(u64);
 #[derive(Default, Debug, Component)]
 pub struct GlobalTrackedVoxels {
 	last_grid_id: TrackedVoxelId,
-	tracked_voxels: HashMap<TrackedVoxelId, (GridId, IVec3)>,
+	tracked_voxels: FxHashMap<TrackedVoxelId, (GridId, IVec3)>,
 }
 
 impl GlobalTrackedVoxels {

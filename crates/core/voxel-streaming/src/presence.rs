@@ -1,6 +1,5 @@
-use std::collections::HashMap;
-
 use bevy::prelude::*;
+use rustc_hash::FxHashMap;
 use bile_data::{DirtyState, streaming::{api::StreamId, consuming::{ConsumingNodeAPI, Requester}}};
 use bile_math::NonZeroRegion;
 use bile_region_loader::RegionUpdated;
@@ -41,7 +40,7 @@ fn union(a: NonZeroRegion, b: NonZeroRegion) -> NonZeroRegion {
 	NonZeroRegion::from_min_end(a.min().min(b.min()), a.end().max(b.end())).unwrap()
 }
 
-fn grow_bounds(commands: &mut Commands, bounds: &mut Query<&mut NodeBounds>, added: HashMap<GridId, NonZeroRegion>) {
+fn grow_bounds(commands: &mut Commands, bounds: &mut Query<&mut NodeBounds>, added: FxHashMap<GridId, NonZeroRegion>) {
 	for (grid, region) in added {
 		match bounds.get_mut(grid) {
 			Ok(mut bounds) => {
@@ -72,7 +71,7 @@ pub(crate) fn update_presence(
 		node.gatherer.request(&mut requester, entity, grid);
 	}
 
-	let mut added: HashMap<GridId, NonZeroRegion> = HashMap::new();
+	let mut added: FxHashMap<GridId, NonZeroRegion> = FxHashMap::default();
 	let mut add = |grid: GridId, region: NonZeroRegion| {
 		added.entry(grid).and_modify(|bounds| *bounds = union(*bounds, region)).or_insert(region);
 	};

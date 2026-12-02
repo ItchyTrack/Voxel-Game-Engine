@@ -1,10 +1,9 @@
-use std::collections::HashMap;
-
 use bevy::prelude::*;
 use bile_data::{
 	DataType, DirtyState, Request,
 	streaming::{api::StreamId, consuming::Requester},
 };
+use rustc_hash::FxHashMap;
 
 struct Gathering<DT: DataType> {
 	stream: StreamId,
@@ -32,13 +31,13 @@ pub enum Gathered<DT: DataType> {
 /// Collects the parts of streamed requests for a consuming node. Data that is stale before it was delivered is
 /// requested again, so only up to date data is delivered.
 pub struct StreamGatherer<DT: DataType> {
-	gathering: HashMap<DT::Params, Gathering<DT>>,
+	gathering: FxHashMap<DT::Params, Gathering<DT>>,
 	dirtied: Vec<(DT::Params, Option<DT::Diff>)>,
 	restarts_stale: bool,
 }
 
 impl<DT: DataType> Default for StreamGatherer<DT> {
-	fn default() -> Self { Self { gathering: HashMap::new(), dirtied: Vec::new(), restarts_stale: true } }
+	fn default() -> Self { Self { gathering: FxHashMap::default(), dirtied: Vec::new(), restarts_stale: true } }
 }
 
 impl<DT: DataType> StreamGatherer<DT> {

@@ -1,6 +1,5 @@
-use std::collections::HashMap;
-
 use bevy::prelude::*;
+use rustc_hash::FxHashMap;
 use voxel_data::voxels::{VoxelRef, VoxelType, VoxelTypeInfo, Voxels};
 use tile_data::chunk_of;
 use tile_data::CHUNK_SIZE;
@@ -9,7 +8,7 @@ use crate::VoxelSdf;
 
 pub struct StreamingVoxels {
 	voxel_type_info: VoxelTypeInfo,
-	chunks: HashMap<IVec3, Voxels>,
+	chunks: FxHashMap<IVec3, Voxels>,
 }
 
 impl StreamingVoxels {
@@ -18,7 +17,7 @@ impl StreamingVoxels {
 	}
 
 	pub fn new_with_type(voxel_type_info: VoxelTypeInfo) -> Self {
-		Self { voxel_type_info, chunks: HashMap::new() }
+		Self { voxel_type_info, chunks: FxHashMap::default() }
 	}
 
 	pub fn reserve(&mut self, _additional: usize) {}
@@ -70,7 +69,7 @@ impl StreamingVoxels {
 		self.chunks.keys().copied()
 	}
 
-	pub fn into_chunk_data(self) -> HashMap<IVec3, Voxels> {
+	pub fn into_chunk_data(self) -> FxHashMap<IVec3, Voxels> {
 		self.chunks
 	}
 }

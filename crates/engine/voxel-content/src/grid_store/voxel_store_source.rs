@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use bile_data::{
@@ -6,6 +6,7 @@ use bile_data::{
 	streaming::{api::StreamId, consuming::{ConsumingNodeAPI, Requester}, gather},
 };
 use bile_math::NonZeroRegion;
+use rustc_hash::FxHashMap;
 use tile_data::{chunk_aligned, chunk_of, chunk_origin, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelTypeInfo, Voxels}};
 use voxel_mass::{MassChanges, MassDelta, MassError, MassPart, MassProperties, VoxelMassReaders, VoxelMassSource};
@@ -31,10 +32,10 @@ struct Acquisition {
 pub struct VoxelStoreSource {
 	id: Option<SourceId>,
 	ownership: VoxelOwnership,
-	grids: HashMap<GridId, GridStore>,
-	acquisitions: HashMap<(GridId, IVec3), Acquisition>,
-	owned_mass: HashMap<GridId, MassProperties>,
-	mass_errors: HashMap<GridId, MassError>,
+	grids: FxHashMap<GridId, GridStore>,
+	acquisitions: FxHashMap<(GridId, IVec3), Acquisition>,
+	owned_mass: FxHashMap<GridId, MassProperties>,
+	mass_errors: FxHashMap<GridId, MassError>,
 	mass_changes: MassChanges,
 	// The edits whose consumers were not dirtied yet
 	edits: Vec<(GridId, NonZeroRegion, VoxelEdit)>,
@@ -51,7 +52,7 @@ impl VoxelStoreSource {
 	}
 
 	/// Stores chunks of a grid no other source has. The store owns them from now on.
-	pub fn insert_chunk_data(&mut self, grid: GridId, chunk_data: HashMap<IVec3, Voxels>) {
+	pub fn insert_chunk_data(&mut self, grid: GridId, chunk_data: FxHashMap<IVec3, Voxels>) {
 		let id = self.id();
 		for (chunk, voxels) in chunk_data {
 			let store = self.grids.entry(grid).or_default();
