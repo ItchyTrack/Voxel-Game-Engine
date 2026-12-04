@@ -1,5 +1,6 @@
 use bevy::prelude::*;
-use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::consuming::BileRegisterStreamingConsumer};
+use bevy_trait_query::RegisterExt;
+use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::api::RequesterAPI};
 use lightyear::prelude::{AppTriggerExt, NetworkDirection};
 use voxel_sources::VoxelData;
 
@@ -42,7 +43,7 @@ impl Plugin for VoxelLoadPlugin {
 		if self.enable_server {
 			app.world_mut().spawn((Name::new("Server Voxel Load Node"), ServerVoxelLoadNode::default()));
 			app.init_resource::<PendingVoxelLoads>()
-				.register_consumer_streaming::<VoxelData, ServerVoxelLoadNode>()
+				.register_component_as::<dyn RequesterAPI<VoxelData>, ServerVoxelLoadNode>()
 				.add_observer(server::receive_voxel_load_request)
 				.add_observer(server::receive_voxel_load_cancel)
 				.add_observer(server::receive_voxel_load_retry)

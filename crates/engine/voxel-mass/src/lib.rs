@@ -18,11 +18,12 @@ pub use source::{ChunkMassTransferred, MassChanges, VoxelMassNode, VoxelMassSour
 pub use voxel::{VoxelMassAppExt, VoxelMassReaders, VoxelMassValue, mass_properties_of_voxels};
 
 use bevy::prelude::*;
+use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, WantCommands};
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet,
-	simple::producing::BileRegisterSimpleProducer,
-	streaming::{consuming::BileRegisterStreamingConsumer, storage::BileAddStreamingStorage},
+	simple::api::FulfillerAPI,
+	streaming::{api::RequesterAPI, storage::BileAddStreamingStorage},
 };
 use voxel_data::{body::Body, grid::Grid};
 
@@ -63,8 +64,8 @@ impl Plugin for VoxelMassPlugin {
 			.add_message::<ChunkMassTransferred>()
 			.add_streaming_storage::<GridMassParts>()
 			.add_component_data::<GridMass>()
-			.register_producer_simple::<GridMass, GridMassNode>()
-			.register_consumer_streaming::<GridMassParts, GridMassNode>()
+			.register_component_as::<dyn FulfillerAPI<GridMass>, GridMassNode>()
+			.register_component_as::<dyn RequesterAPI<GridMassParts>, GridMassNode>()
 			.add_observer(want_grid_mass)
 			.add_systems(BileDataSchedule, (
 				grid::dirty_grid_masses.in_set(BileDataSystemSet::PropagateDirty),

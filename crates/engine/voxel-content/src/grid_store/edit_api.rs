@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
-use bile_data::streaming::consuming::Requester;
+use bile_data::streaming::api::Requester;
 use tile_data::{chunk_region, chunks_in};
 use voxel_data::grid::{Grid, GridId};
 use voxel_mass::{

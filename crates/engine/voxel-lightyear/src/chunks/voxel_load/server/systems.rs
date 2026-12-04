@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use bile_data::streaming::consuming::Requester;
+use bile_data::streaming::api::Requester;
 use lightyear::prelude::{EventSender, NetworkingMetadata, RemoteEvent};
 use voxel_sources::VoxelData;
 

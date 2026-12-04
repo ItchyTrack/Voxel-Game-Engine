@@ -4,8 +4,8 @@ use bevy::prelude::*;
 use bile_components::ComponentData;
 use bile_data::{
 	DataType, DirtyState, Request,
-	simple,
-	streaming::{api::StreamId, consuming::{ConsumingNodeAPI, Requester}},
+	simple::api::{DataDirtier, DataPasser, SimpleFulfillerAPI},
+	streaming::api::{Requester, SimpleRequesterAPI, StreamId},
 };
 use voxel_data::grid::GridId;
 use voxel_sources::{Gathered, StreamGatherer};
@@ -89,7 +89,7 @@ pub struct GridMassNode {
 	dirtied: Vec<GridId>,
 }
 
-impl simple::producing::ProducingNodeAPI<GridMass> for GridMassNode {
+impl SimpleFulfillerAPI<GridMass> for GridMassNode {
 	fn cost(&self, _request: &Request<GridMass>) -> Option<f32> { Some(1.0) }
 
 	fn request(&mut self, request: Request<GridMass>) {
@@ -103,12 +103,12 @@ impl simple::producing::ProducingNodeAPI<GridMass> for GridMassNode {
 	}
 }
 
-impl ConsumingNodeAPI<GridMassParts> for GridMassNode {
-	fn push_data(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, part: MassPart) {
+impl SimpleRequesterAPI<GridMassParts> for GridMassNode {
+	fn push(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, part: MassPart) {
 		self.gatherer.push_data(stream_id, grid, dirty_state, part);
 	}
 
-	fn finish_data(&mut self, stream_id: StreamId, grid: &GridId) {
+	fn finish(&mut self, stream_id: StreamId, grid: &GridId) {
 		self.gatherer.finish_data(stream_id, grid);
 	}
 
@@ -120,7 +120,7 @@ impl ConsumingNodeAPI<GridMassParts> for GridMassNode {
 pub(crate) fn update_grid_masses(
 	node: Single<(Entity, &mut GridMassNode)>,
 	mut requester: Requester<GridMassParts>,
-	mut passer: simple::producing::DataPasser<GridMass>,
+	mut passer: DataPasser<GridMass>,
 ) {
 	let (entity, node) = node.into_inner();
 	let node = node.into_inner();
@@ -155,7 +155,7 @@ pub(crate) fn update_grid_masses(
 	}
 }
 
-pub(crate) fn dirty_grid_masses(node: Single<&mut GridMassNode>, mut dirtier: simple::producing::DataDirtier<GridMass>) {
+pub(crate) fn dirty_grid_masses(node: Single<&mut GridMassNode>, mut dirtier: DataDirtier<GridMass>) {
 	let mut node = node.into_inner();
 	if node.dirtied.is_empty() { return; }
 	let tick = dirtier.current_tick();

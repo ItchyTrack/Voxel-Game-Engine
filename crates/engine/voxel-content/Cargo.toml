@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 bevy = { workspace = true }
+bevy-trait-query = { workspace = true }
 rustc-hash = { workspace = true }
 bytemuck = { workspace = true }
 dot_vox = "5.2.0"

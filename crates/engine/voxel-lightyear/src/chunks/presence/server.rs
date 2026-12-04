@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::log::warn;
 use bevy::prelude::*;
-use bile_data::{DirtyState, streaming::{api::StreamId, consuming::{ConsumingNodeAPI, Requester}}};
+use bile_data::{DirtyState, streaming::api::{Requester, SimpleRequesterAPI, StreamId}};
 use bile_math::NonZeroRegion;
 use lightyear::prelude::{EventSender, PeerId, NetworkingMetadata, RemoteEvent};
 use voxel_data::grid::GridId;
@@ -37,12 +37,12 @@ pub(super) struct ServerPresenceNode {
 	presence: StreamGatherer<VoxelPresence>,
 }
 
-impl ConsumingNodeAPI<VoxelPresence> for ServerPresenceNode {
-	fn push_data(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, region: NonZeroRegion) {
+impl SimpleRequesterAPI<VoxelPresence> for ServerPresenceNode {
+	fn push(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, region: NonZeroRegion) {
 		self.presence.push_data(stream_id, grid, dirty_state, region);
 	}
 
-	fn finish_data(&mut self, stream_id: StreamId, grid: &GridId) {
+	fn finish(&mut self, stream_id: StreamId, grid: &GridId) {
 		self.presence.finish_data(stream_id, grid);
 	}
 

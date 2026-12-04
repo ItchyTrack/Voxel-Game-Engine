@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState,
-	streaming::{api::StreamId, consuming::{ConsumingNodeAPI, Requester}, gather},
+	streaming::{api::{Requester, SimpleRequesterAPI, StreamId}, gather},
 };
 use bile_math::NonZeroRegion;
 use rustc_hash::FxHashMap;
@@ -250,12 +250,12 @@ impl StoreAcquisitionNode {
 	}
 }
 
-impl ConsumingNodeAPI<VoxelData> for StoreAcquisitionNode {
-	fn push_data(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
+impl SimpleRequesterAPI<VoxelData> for StoreAcquisitionNode {
+	fn push(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
 		self.gatherer.push_data(stream_id, params, dirty_state, data);
 	}
 
-	fn finish_data(&mut self, stream_id: StreamId, params: &VoxelRequest) {
+	fn finish(&mut self, stream_id: StreamId, params: &VoxelRequest) {
 		self.gatherer.finish_data(stream_id, params);
 	}
 

@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use rustc_hash::FxHashMap;
-use bile_data::{DirtyState, streaming::{api::StreamId, consuming::{ConsumingNodeAPI, Requester}}};
+use bile_data::{DirtyState, streaming::api::{Requester, SimpleRequesterAPI, StreamId}};
 use bile_math::NonZeroRegion;
 use bile_region_loader::RegionUpdated;
 use bile_scene::NodeBounds;
@@ -15,12 +15,12 @@ pub struct ChunkPresenceNode {
 	gatherer: StreamGatherer<VoxelPresence>,
 }
 
-impl ConsumingNodeAPI<VoxelPresence> for ChunkPresenceNode {
-	fn push_data(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, region: NonZeroRegion) {
+impl SimpleRequesterAPI<VoxelPresence> for ChunkPresenceNode {
+	fn push(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, region: NonZeroRegion) {
 		self.gatherer.push_data(stream_id, grid, dirty_state, region);
 	}
 
-	fn finish_data(&mut self, stream_id: StreamId, grid: &GridId) {
+	fn finish(&mut self, stream_id: StreamId, grid: &GridId) {
 		self.gatherer.finish_data(stream_id, grid);
 	}
 

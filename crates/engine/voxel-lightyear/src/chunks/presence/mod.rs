@@ -1,5 +1,6 @@
 use bevy::prelude::*;
-use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::consuming::BileRegisterStreamingConsumer};
+use bevy_trait_query::RegisterExt;
+use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::api::RequesterAPI};
 use lightyear::prelude::{AppTriggerExt, NetworkDirection};
 use voxel_sources::VoxelPresence;
 
@@ -31,7 +32,7 @@ impl Plugin for PresencePlugin {
 		if self.enable_server {
 			app.world_mut().spawn((Name::new("Server Presence Node"), server::ServerPresenceNode::default()));
 			app.init_resource::<server::PendingPresenceLoads>()
-				.register_consumer_streaming::<VoxelPresence, server::ServerPresenceNode>()
+				.register_component_as::<dyn RequesterAPI<VoxelPresence>, server::ServerPresenceNode>()
 				.add_observer(server::receive_request)
 				.add_observer(server::receive_cancel)
 				.add_systems(BileDataSchedule, server::update_presence.in_set(BileDataSystemSet::Request))

@@ -10,11 +10,12 @@ use bevy::{
 	prelude::*,
 	tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
+use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData};
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
-	simple::{self, diff::BileRegisterDiff, producing::BileRegisterSimpleProducer},
-	streaming::{api::StreamId, consuming::{BileRegisterStreamingConsumer, ConsumingNodeAPI, Requester}},
+	simple::{self, api::{FulfillerAPI, SimpleFulfillerAPI}, diff::BileRegisterDiff},
+	streaming::api::{Requester, RequesterAPI, SimpleRequesterAPI, StreamId},
 };
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
 use voxel_data::grid::GridId;
@@ -103,7 +104,7 @@ impl<B: VoxelTileBuilder> VoxelTileNode<B> {
 	}
 }
 
-impl<B: VoxelTileBuilder> simple::producing::ProducingNodeAPI<TileComponentData<B::Output>> for VoxelTileNode<B> {
+impl<B: VoxelTileBuilder> SimpleFulfillerAPI<TileComponentData<B::Output>> for VoxelTileNode<B> {
 	fn cost(&self, _request: &Request<TileComponentData<B::Output>>) -> Option<f32> { Some(1.0) }
 
 	fn request(&mut self, request: Request<TileComponentData<B::Output>>) {
@@ -130,12 +131,12 @@ impl<B: VoxelTileBuilder> simple::diff::DiffApplyingNode<TileComponentData<B::Ou
 	}
 }
 
-impl<B: VoxelTileBuilder> ConsumingNodeAPI<VoxelData> for VoxelTileNode<B> {
-	fn push_data(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
+impl<B: VoxelTileBuilder> SimpleRequesterAPI<VoxelData> for VoxelTileNode<B> {
+	fn push(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
 		self.voxels.push_data(stream_id, params, dirty_state, data);
 	}
 
-	fn finish_data(&mut self, stream_id: StreamId, params: &VoxelRequest) {
+	fn finish(&mut self, stream_id: StreamId, params: &VoxelRequest) {
 		self.voxels.finish_data(stream_id, params);
 	}
 
@@ -147,7 +148,7 @@ impl<B: VoxelTileBuilder> ConsumingNodeAPI<VoxelData> for VoxelTileNode<B> {
 fn update_voxel_tiles<B: VoxelTileBuilder>(
 	node: Single<(Entity, &mut VoxelTileNode<B>)>,
 	mut requester: Requester<VoxelData>,
-	mut passer: simple::producing::DataPasser<TileComponentData<B::Output>>,
+	mut passer: simple::api::DataPasser<TileComponentData<B::Output>>,
 ) {
 	let (entity, node) = node.into_inner();
 	let node = node.into_inner();
@@ -218,7 +219,7 @@ fn update_voxel_tiles<B: VoxelTileBuilder>(
 
 fn dirty_voxel_tiles<B: VoxelTileBuilder>(
 	node: Single<&mut VoxelTileNode<B>>,
-	mut dirtier: simple::producing::DataDirtier<TileComponentData<B::Output>>,
+	mut dirtier: simple::api::DataDirtier<TileComponentData<B::Output>>,
 ) {
 	let mut node = node.into_inner();
 	if node.dirtied.is_empty() { return; }
@@ -245,9 +246,9 @@ impl TileBuilderAppExt for App {
 		assert!(newly_registered, "tile builder already registered for {}", std::any::type_name::<B::Output>());
 		self.world_mut().spawn((Name::new(std::any::type_name::<B>()), VoxelTileNode::new(builder)));
 		self.add_component_data::<TileComponentData<B::Output>>()
-			.register_producer_simple::<TileComponentData<B::Output>, VoxelTileNode<B>>()
+			.register_component_as::<dyn FulfillerAPI<TileComponentData<B::Output>>, VoxelTileNode<B>>()
 			.register_diff_applier::<TileComponentData<B::Output>, VoxelTileNode<B>>()
-			.register_consumer_streaming::<VoxelData, VoxelTileNode<B>>()
+			.register_component_as::<dyn RequesterAPI<VoxelData>, VoxelTileNode<B>>()
 			.add_systems(BileDataSchedule, (
 				dirty_voxel_tiles::<B>.in_set(BileDataSystemSet::PropagateDirty),
 				update_voxel_tiles::<B>.in_set(BileDataSystemSet::Request),

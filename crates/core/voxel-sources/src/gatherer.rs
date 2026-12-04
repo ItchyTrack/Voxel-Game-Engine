@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bile_data::{
 	DataType, DirtyState, Request,
-	streaming::{api::StreamId, consuming::Requester},
+	streaming::api::{Requester, StreamId},
 };
 use rustc_hash::FxHashMap;
 

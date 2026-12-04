@@ -4,7 +4,7 @@ use bevy::log::warn;
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState,
-	streaming::{api::StreamId, consuming::{ConsumingNodeAPI, Requester}},
+	streaming::api::{Requester, SimpleRequesterAPI, StreamId},
 };
 use lightyear::prelude::PeerId;
 use voxel_data::{compressed_voxels::CompressedVoxels, grid::GridId};
@@ -83,12 +83,12 @@ pub(crate) struct ServerVoxelLoadNode {
 	voxels: StreamGatherer<VoxelData>,
 }
 
-impl ConsumingNodeAPI<VoxelData> for ServerVoxelLoadNode {
-	fn push_data(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
+impl SimpleRequesterAPI<VoxelData> for ServerVoxelLoadNode {
+	fn push(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
 		self.voxels.push_data(stream_id, params, dirty_state, data);
 	}
 
-	fn finish_data(&mut self, stream_id: StreamId, params: &VoxelRequest) {
+	fn finish(&mut self, stream_id: StreamId, params: &VoxelRequest) {
 		self.voxels.finish_data(stream_id, params);
 	}
 

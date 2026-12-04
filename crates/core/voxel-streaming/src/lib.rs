@@ -1,5 +1,6 @@
 use bevy::prelude::*;
-use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::consuming::BileRegisterStreamingConsumer};
+use bevy_trait_query::RegisterExt;
+use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::api::RequesterAPI};
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, TileInstances, TileKey};
 use voxel_data::grid::Grid;
 use voxel_sources::VoxelPresence;
@@ -38,7 +39,7 @@ impl Plugin for VoxelStreamingPlugin {
 			app.add_plugins(bile_tiles::TileDataPlugin);
 		}
 		app.world_mut().spawn((Name::new("Chunk Presence Node"), ChunkPresenceNode::default()));
-		app.register_consumer_streaming::<VoxelPresence, ChunkPresenceNode>();
+		app.register_component_as::<dyn RequesterAPI<VoxelPresence>, ChunkPresenceNode>();
 		app.register_required_components::<Grid, TileInstances>();
 		app.add_message::<bile_components::ComponentResolved>()
 			.add_message::<bile_region_loader::RegionUpdated>()

@@ -7,7 +7,8 @@ pub use grid_store::GridStore;
 pub use voxel_store_source::{StoreAcquisitionNode, VoxelStoreSource};
 
 use bevy::prelude::*;
-use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::consuming::BileRegisterStreamingConsumer};
+use bevy_trait_query::RegisterExt;
+use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::api::RequesterAPI};
 use voxel_mass::{VoxelMassReaders, VoxelMassSourceAppExt};
 use voxel_sources::{VoxelData, VoxelSourcesAppExt};
 
@@ -20,7 +21,7 @@ impl Plugin for VoxelStoreSourcePlugin {
 		app.world_mut().spawn((Name::new("Voxel Store Acquisitions"), StoreAcquisitionNode::default()));
 		app.add_voxel_source(VoxelStoreSource::new(mass_readers))
 			.add_voxel_mass_source::<VoxelStoreSource>()
-			.register_consumer_streaming::<VoxelData, StoreAcquisitionNode>()
+			.register_component_as::<dyn RequesterAPI<VoxelData>, StoreAcquisitionNode>()
 			.add_systems(BileDataSchedule, (
 				voxel_store_source::dirty_store_edits.in_set(BileDataSystemSet::PropagateDirty),
 				voxel_store_source::complete_store_acquisitions.in_set(BileDataSystemSet::Request),
