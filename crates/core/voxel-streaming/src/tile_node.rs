@@ -10,13 +10,13 @@ use bevy::{
 	tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
 use bevy_trait_query::RegisterExt;
-use bile_components::{AddComponentData, ComponentData};
+use bile_components::{AddComponentData, ComponentData, Want, WantCommands};
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
 	simple::{self, api::{FulfillerAPI, SimpleFulfillerAPI}, diff::BileRegisterDiff},
 	streaming::api::{Requester, RequesterAPI, SimpleRequesterAPI, StreamId},
 };
-use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
+use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesiredComponents, RegisterTileClass, TileKey};
 use rustc_hash::{FxHashMap, FxHashSet};
 use voxel_data::grid::GridId;
 use voxel_sources::{Gathered, StreamGatherer, VoxelData, VoxelRegion, VoxelRequest, edit::VoxelEdit};
@@ -275,9 +275,24 @@ impl TileBuilderAppExt for App {
 fn desire_class_component<Class: Component, C: Component + Clone>(
 	mut commands: Commands,
 	class: ComponentIdFor<Class>,
-	tiles: Query<(Entity, &TileKey, &ChildOf), Added<Class>>,
+	component: ComponentIdFor<C>,
+	mut tiles: Query<(Entity, &TileKey, &ChildOf, &mut DesiredComponents, Option<&mut Want<TileComponentData<C>>>), Added<Class>>,
 ) {
-	for (entity, &key, child_of) in &tiles {
-		commands.entity(entity).add_desired_component::<TileComponentData<C>>(class.get(), (child_of.parent(), key));
+	let class_id = class.get();
+	let component_id = component.get();
+	for (entity, &key, child_of, mut desired_components, want) in &mut tiles {
+		let already_desired = desired_components.is_component_desired(component_id);
+		if !desired_components.add_desired(class_id, component_id) {
+			continue;
+		}
+		let params = (child_of.parent(), key);
+		if let Some(mut want) = want {
+			assert!(want.params() == &params, "an entity can only want a component with one set of params");
+			want.bypass_change_detection().increment();
+		} else if !already_desired {
+			commands.entity(entity).insert(Want::<TileComponentData<C>>::new(params));
+		} else {
+			commands.entity(entity).want::<TileComponentData<C>>(params);
+		}
 	}
 }
