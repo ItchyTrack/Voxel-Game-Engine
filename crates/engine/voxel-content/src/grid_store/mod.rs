@@ -12,7 +12,7 @@ use bile_data::{
 	BileDataSchedule, BileDataSystemSet,
 	streaming::{api::RequesterAPI, gather::BileRegisterGather},
 };
-use voxel_mass::{VoxelMassReaders, VoxelMassSourceAppExt};
+use voxel_mass::{GridMassParts, VoxelMassPlugin, VoxelMassReaders};
 use voxel_sources::{VoxelData, VoxelOwnership, VoxelPresence, VoxelSourcesPlugin};
 
 #[derive(Default)]
@@ -22,6 +22,9 @@ impl Plugin for VoxelStoreSourcePlugin {
 	fn build(&self, app: &mut App) {
 		if !app.is_plugin_added::<VoxelSourcesPlugin>() {
 			app.add_plugins(VoxelSourcesPlugin);
+		}
+		if !app.is_plugin_added::<VoxelMassPlugin>() {
+			app.add_plugins(VoxelMassPlugin::default());
 		}
 		let ownership = app.world().resource::<VoxelOwnership>().clone();
 		let id = ownership.register_source();
@@ -33,7 +36,7 @@ impl Plugin for VoxelStoreSourcePlugin {
 		));
 		app.register_producer_gather::<VoxelData, VoxelStoreSource>()
 			.register_producer_gather::<VoxelPresence, VoxelStoreSource>()
-			.add_voxel_mass_source::<VoxelStoreSource>()
+			.register_producer_gather::<GridMassParts, VoxelStoreSource>()
 			.register_component_as::<dyn RequesterAPI<VoxelData>, StoreAcquisitionNode>()
 			.add_systems(BileDataSchedule, (
 				voxel_store_source::dirty_store_edits.in_set(BileDataSystemSet::PropagateDirty),

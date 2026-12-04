@@ -16,7 +16,7 @@ use voxel_data::{
 	grid::GridId,
 	voxels::{VoxelType, Voxels},
 };
-use voxel_mass::{MassError, MassPart, MassProperties, VoxelMassReaders, VoxelMassSource, mass_properties_of_voxels};
+use voxel_mass::{ChunkMassTransferred, GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
 use voxel_sources::{SourceId, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSourceChanged, VoxelSourcesPlugin};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use voxel_trees::grid_tree::NonZeroRegion;
@@ -64,12 +64,14 @@ pub struct VoxFileSource<T: VoxMaterialVoxel> {
 	ownership: VoxelOwnership,
 	inner: Arc<VoxFileSourceInner<T>>,
 	masses: FxHashMap<GridId, (GridBinding, MassProperties)>,
+	given_away_mass: FxHashMap<GridId, MassProperties>,
 	sender: Sender<VoxMessage>,
 	receiver: Receiver<VoxMessage>,
 	streams: FxHashMap<StreamId, VoxStream>,
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
 	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
 }
 
 pub struct VoxFileSourcePlugin<T: VoxMaterialVoxel>(PhantomData<fn() -> T>);
@@ -83,6 +85,9 @@ impl<T: VoxMaterialVoxel> Plugin for VoxFileSourcePlugin<T> {
 		if !app.is_plugin_added::<VoxelSourcesPlugin>() {
 			app.add_plugins(VoxelSourcesPlugin);
 		}
+		if !app.is_plugin_added::<VoxelMassPlugin>() {
+			app.add_plugins(VoxelMassPlugin::default());
+		}
 		let ownership = app.world().resource::<VoxelOwnership>().clone();
 		let id = ownership.register_source();
 		app.world_mut().spawn((
@@ -91,6 +96,7 @@ impl<T: VoxMaterialVoxel> Plugin for VoxFileSourcePlugin<T> {
 		));
 		app.register_producer_gather::<VoxelData, VoxFileSource<T>>()
 			.register_producer_gather::<VoxelPresence, VoxFileSource<T>>()
+			.register_producer_gather::<GridMassParts, VoxFileSource<T>>()
 			.add_systems(PreUpdate, sync_vox_bindings::<T>)
 			.add_systems(BileDataSchedule, (
 				dirty_vox_source::<T>.in_set(BileDataSystemSet::PropagateDirty),
@@ -154,12 +160,14 @@ impl<T: VoxMaterialVoxel> VoxFileSource<T> {
 				files: RwLock::new(FxHashMap::default()),
 			}),
 			masses: FxHashMap::default(),
+			given_away_mass: FxHashMap::default(),
 			sender,
 			receiver,
 			streams: FxHashMap::default(),
 			by_params: FxHashMap::default(),
 			requests: FxHashMap::default(),
 			pending_presence: Vec::new(),
+			pending_mass: Vec::new(),
 		}
 	}
 
@@ -427,6 +435,20 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelPresence> for VoxFileSou
 	}
 }
 
+impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<GridMassParts> for VoxFileSource<T> {
+	fn cost(&self, request: &Request<GridMassParts>) -> Option<f32> {
+		self.inner.bindings.read().unwrap().contains_key(&request.params).then_some(1.0)
+	}
+
+	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
+		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
+	}
+
+	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	}
+}
+
 fn sync_vox_bindings<T: VoxMaterialVoxel>(
 	mut node: Single<&mut VoxFileSource<T>>,
 	bound: Query<(Entity, &VoxFileGrid<T>), Changed<VoxFileGrid<T>>>,
@@ -435,6 +457,7 @@ fn sync_vox_bindings<T: VoxMaterialVoxel>(
 	for grid in unbound.read() {
 		node.inner.bindings.write().unwrap().remove(&grid);
 		node.masses.remove(&grid);
+		node.given_away_mass.remove(&grid);
 	}
 	for (grid, binding) in &bound {
 		node.inner.bindings.write().unwrap().insert(grid, binding.binding.clone());
@@ -442,10 +465,13 @@ fn sync_vox_bindings<T: VoxMaterialVoxel>(
 }
 
 fn dirty_vox_source<T: VoxMaterialVoxel>(
-	mut node: Single<&mut VoxFileSource<T>>,
+	node: Single<&mut VoxFileSource<T>>,
 	mut changes: MessageReader<VoxelSourceChanged>,
 	mut voxels: gather::DataDirtier<VoxelData>,
+	mut transferred: MessageReader<ChunkMassTransferred>,
+	mut mass: gather::DataDirtier<GridMassParts>,
 ) {
+	let mut node = node.into_inner();
 	let node = &mut *node;
 	let tick = voxels.current_tick();
 	for change in changes.read() {
@@ -453,12 +479,22 @@ fn dirty_vox_source<T: VoxMaterialVoxel>(
 			node.dirty_region(change.grid, change.region, tick, &mut voxels);
 		}
 	}
+	let mass_tick = mass.current_tick();
+	let bindings = node.inner.bindings.read().unwrap();
+	for transferred in transferred.read() {
+		if !bindings.contains_key(&transferred.grid) { continue; }
+		let given_away = node.given_away_mass.entry(transferred.grid).or_insert(MassProperties::ZERO);
+		*given_away = given_away.add(transferred.mass);
+		mass.mark_dirty(&transferred.grid, mass_tick, Some(&MassDelta { removed: transferred.mass, ..default() }));
+	}
 }
 
 fn pass_vox_data<T: VoxMaterialVoxel>(
 	node: Single<(Entity, &mut VoxFileSource<T>)>,
+	readers: Res<VoxelMassReaders>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut presence: gather::DataPasser<VoxelPresence>,
+	mut mass: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
@@ -469,6 +505,15 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 			presence.push(entity, stream_id, &grid, DirtyState::UpToDate, region);
 		}
 		presence.finish(entity, stream_id, &grid);
+	}
+	for (stream_id, grid, _) in std::mem::take(&mut node.pending_mass) {
+		if let Some(mut part) = node.grid_mass(grid, &readers) {
+			if let Some(&given_away) = node.given_away_mass.get(&grid) {
+				part.properties = part.properties.replaced([(given_away, MassProperties::ZERO)]);
+			}
+			mass.push(entity, stream_id, &grid, DirtyState::UpToDate, part);
+		}
+		mass.finish(entity, stream_id, &grid);
 	}
 	for message in node.receiver.try_iter() {
 		match message {
@@ -495,11 +540,7 @@ pub fn vox_file_source<T: VoxMaterialVoxel>() -> VoxFileSource<T> {
 	VoxFileSource::new()
 }
 
-impl<T: VoxMaterialVoxel> VoxelMassSource for VoxFileSource<T> {
-	fn serves_mass(&self, grid: GridId) -> bool {
-		self.inner.bindings.read().unwrap().contains_key(&grid)
-	}
-
+impl<T: VoxMaterialVoxel> VoxFileSource<T> {
 	fn grid_mass(&mut self, grid: GridId, readers: &VoxelMassReaders) -> Option<MassPart> {
 		let binding = self.inner.binding(grid)?;
 		if let Some((current, mass)) = self.masses.get(&grid) && current == &binding {

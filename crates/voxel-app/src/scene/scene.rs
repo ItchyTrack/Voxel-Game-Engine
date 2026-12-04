@@ -7,21 +7,18 @@ use std::path::PathBuf;
 
 use basic_voxel::{BasicVoxel, MarchingVoxel};
 use voxel_content::{
-	SdfSourcePlugin, StreamingVoxels, VoxFileGrid, VoxFileSource, VoxFileSourcePlugin, VoxelStoreSource,
+	SdfSourcePlugin, StreamingVoxels, VoxFileGrid, VoxFileSourcePlugin, VoxelStoreSource,
 };
 use voxel_data::grid::Grid;
 use voxel_data::voxels::VoxelType;
 use voxel_physics::components::VoxelCollider;
 use voxel_lightyear::ReplicateVoxels;
-use voxel_mass::{RotationalInertia, VoxelMass, VoxelMassSourceAppExt};
+use voxel_mass::{RotationalInertia, VoxelMass};
 use voxel_physics::{
 	AngularVelocity, BallJoint, Impulses, IsStatic, RigidBody, VoxelPhysicsAppExt
 };
 
 use crate::voxel::spawn_grid::spawn_grid;
-
-type SceneVoxFileSource = VoxFileSource<BasicVoxel>;
-type MarchingVoxFileSource = VoxFileSource<MarchingVoxel>;
 
 pub struct ScenePlugin;
 
@@ -33,8 +30,6 @@ impl Plugin for ScenePlugin {
 				VoxFileSourcePlugin::<MarchingVoxel>::default(),
 				SdfSourcePlugin,
 			))
-			.add_voxel_mass_source::<SceneVoxFileSource>()
-			.add_voxel_mass_source::<MarchingVoxFileSource>()
 			.add_systems(Startup, setup_scene)
 			.add_physics_apply_systems(drive_orientation);
 	}

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use bevy::{log::warn, math::IVec3};
-use bile_data::{DirtyState, streaming::api::StreamId};
+use bile_data::streaming::api::StreamId;
 use bile_math::NonZeroRegion;
 use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_origin};
 use voxel_data::{compressed_voxels::CompressedVoxels, voxels::Voxels};

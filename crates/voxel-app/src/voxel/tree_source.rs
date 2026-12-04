@@ -24,7 +24,7 @@ use voxel_lightyear::ReplicateVoxels;
 use voxel_sources::{SourceId, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSourceChanged, VoxelSourcesPlugin, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin};
-use voxel_mass::{MassError, MassPart, MassProperties, VoxelMass, VoxelMassReaders, VoxelMassSource, VoxelMassSourceAppExt, mass_properties_of_voxels};
+use voxel_mass::{ChunkMassTransferred, GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
 
 const WOOD_COLORS: [[u8; 4]; 3] = [[103, 67, 38, 255], [119, 78, 43, 255], [132, 88, 48, 255]];
 const LEAF_COLORS: [[u8; 4]; 4] = [[42, 112, 48, 255], [52, 132, 55, 255], [65, 148, 61, 255], [79, 158, 68, 255]];
@@ -80,6 +80,9 @@ impl Plugin for TreeSourcePlugin {
 		if !app.is_plugin_added::<VoxelSourcesPlugin>() {
 			app.add_plugins(VoxelSourcesPlugin);
 		}
+		if !app.is_plugin_added::<VoxelMassPlugin>() {
+			app.add_plugins(VoxelMassPlugin::default());
+		}
 		let grid = Arc::new(OnceLock::new());
 		let bounds = estimated_chunk_bounds(self.settings);
 		let chunks = Arc::new(generate_tree_chunks(self.settings));
@@ -98,7 +101,7 @@ impl Plugin for TreeSourcePlugin {
 		));
 		app.register_producer_gather::<VoxelData, TreeSource>()
 			.register_producer_gather::<VoxelPresence, TreeSource>()
-			.add_voxel_mass_source::<TreeSource>()
+			.register_producer_gather::<GridMassParts, TreeSource>()
 			.insert_resource(TreeGrid { grid, bounds, position: self.position })
 			.add_systems(Startup, spawn_tree)
 			.add_systems(BileDataSchedule, (
@@ -153,6 +156,8 @@ struct TreeSource {
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	requests: TileIndex<VoxelRequest>,
 	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
+	given_away_mass: MassProperties,
 }
 
 impl TreeSource {
@@ -178,6 +183,8 @@ impl TreeSource {
 			by_params: FxHashMap::default(),
 			requests: TileIndex::default(),
 			pending_presence: Vec::new(),
+			pending_mass: Vec::new(),
+			given_away_mass: MassProperties::ZERO,
 		}
 	}
 
@@ -301,11 +308,28 @@ impl gather::ProducingNodeAPI<VoxelPresence> for TreeSource {
 	}
 }
 
+impl gather::ProducingNodeAPI<GridMassParts> for TreeSource {
+	fn cost(&self, request: &Request<GridMassParts>) -> Option<f32> {
+		self.is_mine(request.params).then_some(1.0)
+	}
+
+	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
+		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
+	}
+
+	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	}
+}
+
 fn dirty_tree_source(
-	mut node: Single<&mut TreeSource>,
+	node: Single<&mut TreeSource>,
 	mut changes: MessageReader<VoxelSourceChanged>,
 	mut voxels: gather::DataDirtier<VoxelData>,
+	mut transferred: MessageReader<ChunkMassTransferred>,
+	mut mass: gather::DataDirtier<GridMassParts>,
 ) {
+	let mut node = node.into_inner();
 	let node = &mut *node;
 	let tick = voxels.current_tick();
 	for change in changes.read() {
@@ -313,12 +337,19 @@ fn dirty_tree_source(
 			node.dirty_region(change.grid, change.region, tick, &mut voxels);
 		}
 	}
+	let mass_tick = mass.current_tick();
+	for transferred in transferred.read() {
+		if !node.is_mine(transferred.grid) { continue; }
+		node.given_away_mass = node.given_away_mass.add(transferred.mass);
+		mass.mark_dirty(&transferred.grid, mass_tick, Some(&MassDelta { removed: transferred.mass, ..default() }));
+	}
 }
 
 fn pass_tree_data(
 	node: Single<(Entity, &mut TreeSource)>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut presence: gather::DataPasser<VoxelPresence>,
+	mut mass: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
@@ -327,6 +358,13 @@ fn pass_tree_data(
 			presence.push(entity, stream_id, &grid, DirtyState::UpToDate, node.bounds);
 		}
 		presence.finish(entity, stream_id, &grid);
+	}
+	for (stream_id, grid, _) in std::mem::take(&mut node.pending_mass) {
+		if node.is_mine(grid) {
+			let properties = node.mass.replaced([(node.given_away_mass, MassProperties::ZERO)]);
+			mass.push(entity, stream_id, &grid, DirtyState::UpToDate, MassPart { properties, error: MassError::ZERO });
+		}
+		mass.finish(entity, stream_id, &grid);
 	}
 	for message in node.receiver.try_iter() {
 		match message {
@@ -349,16 +387,6 @@ fn spawn_tree(mut commands: Commands, tree: Res<TreeGrid>) {
 	let grid = commands.spawn((Transform::IDENTITY, Grid::new::<BasicVoxel>(), GridEditIdManager::default(), ReplicateVoxels, VoxelCollider, VoxelMass, NodeBounds::new(tree.bounds))).id();
 	let _ = tree.grid.set(grid);
 	commands.entity(body).add_child(grid);
-}
-
-impl VoxelMassSource for TreeSource {
-	fn serves_mass(&self, grid: GridId) -> bool {
-		self.is_mine(grid)
-	}
-
-	fn grid_mass(&mut self, grid: GridId, _readers: &VoxelMassReaders) -> Option<MassPart> {
-		self.is_mine(grid).then_some(MassPart { properties: self.mass, error: MassError::ZERO })
-	}
 }
 
 #[derive(Clone, Copy, Debug)]

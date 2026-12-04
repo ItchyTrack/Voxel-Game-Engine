@@ -17,7 +17,7 @@ use voxel_data::voxels::VoxelType;
 use voxel_data::grid::{Grid, GridId};
 use voxel_physics::{components::VoxelCollider, IsStatic, RigidBody};
 use voxel_lightyear::ReplicateVoxels;
-use voxel_mass::{MassError, MassPart, VoxelMass, VoxelMassReaders, VoxelMassSource, VoxelMassSourceAppExt};
+use voxel_mass::{ChunkMassTransferred, GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin};
 use voxel_sources::{SourceId, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSourceChanged, VoxelSourcesPlugin, edit::GridEditIdManager};
 use voxel_streaming::bounds_of_chunks;
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
@@ -32,6 +32,9 @@ impl Plugin for ProceduralPlanetPlugin {
 		if !app.is_plugin_added::<VoxelSourcesPlugin>() {
 			app.add_plugins(VoxelSourcesPlugin);
 		}
+		if !app.is_plugin_added::<VoxelMassPlugin>() {
+			app.add_plugins(VoxelMassPlugin::default());
+		}
 		let _ = planet_tiles();
 		let grids = Arc::new(OnceLock::new());
 		let ownership = app.world().resource::<VoxelOwnership>().clone();
@@ -42,7 +45,7 @@ impl Plugin for ProceduralPlanetPlugin {
 		));
 		app.register_producer_gather::<VoxelData, ProceduralPlanetSource>()
 			.register_producer_gather::<VoxelPresence, ProceduralPlanetSource>()
-			.add_voxel_mass_source::<ProceduralPlanetSource>()
+			.register_producer_gather::<GridMassParts, ProceduralPlanetSource>()
 			.insert_resource(PlanetGridMap { grids })
 			.add_systems(Startup, spawn_planet)
 			.add_systems(BileDataSchedule, (
@@ -92,6 +95,8 @@ struct ProceduralPlanetSource {
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
 	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
+	given_away_mass: HashMap<GridId, MassProperties>,
 }
 
 impl ProceduralPlanetSource {
@@ -107,6 +112,8 @@ impl ProceduralPlanetSource {
 			by_params: FxHashMap::default(),
 			requests: FxHashMap::default(),
 			pending_presence: Vec::new(),
+			pending_mass: Vec::new(),
+			given_away_mass: HashMap::new(),
 		}
 	}
 
@@ -225,11 +232,28 @@ impl gather::ProducingNodeAPI<VoxelPresence> for ProceduralPlanetSource {
 	}
 }
 
+impl gather::ProducingNodeAPI<GridMassParts> for ProceduralPlanetSource {
+	fn cost(&self, request: &Request<GridMassParts>) -> Option<f32> {
+		self.serves(request.params).then_some(1.0)
+	}
+
+	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
+		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
+	}
+
+	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	}
+}
+
 fn dirty_planet_source(
-	mut node: Single<&mut ProceduralPlanetSource>,
+	node: Single<&mut ProceduralPlanetSource>,
 	mut changes: MessageReader<VoxelSourceChanged>,
 	mut voxels: gather::DataDirtier<VoxelData>,
+	mut transferred: MessageReader<ChunkMassTransferred>,
+	mut mass: gather::DataDirtier<GridMassParts>,
 ) {
+	let mut node = node.into_inner();
 	let node = &mut *node;
 	let tick = voxels.current_tick();
 	for change in changes.read() {
@@ -237,12 +261,20 @@ fn dirty_planet_source(
 			node.dirty_region(change.grid, change.region, tick, &mut voxels);
 		}
 	}
+	let mass_tick = mass.current_tick();
+	for transferred in transferred.read() {
+		if !node.serves(transferred.grid) { continue; }
+		let given_away = node.given_away_mass.entry(transferred.grid).or_insert(MassProperties::ZERO);
+		*given_away = given_away.add(transferred.mass);
+		mass.mark_dirty(&transferred.grid, mass_tick, Some(&MassDelta { removed: transferred.mass, ..default() }));
+	}
 }
 
 fn pass_planet_data(
 	node: Single<(Entity, &mut ProceduralPlanetSource)>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut presence: gather::DataPasser<VoxelPresence>,
+	mut mass: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
@@ -255,6 +287,16 @@ fn pass_planet_data(
 			}
 		}
 		presence.finish(entity, stream_id, &grid);
+	}
+	for (stream_id, grid, _) in std::mem::take(&mut node.pending_mass) {
+		if let Some(tile) = node.tile_index(grid).and_then(|tile_index| planet_tiles().get(tile_index)) {
+			let mut properties = planet_mass_properties(tile);
+			if let Some(&given_away) = node.given_away_mass.get(&grid) {
+				properties = properties.replaced([(given_away, MassProperties::ZERO)]);
+			}
+			mass.push(entity, stream_id, &grid, DirtyState::UpToDate, MassPart { properties, error: MassError::ZERO });
+		}
+		mass.finish(entity, stream_id, &grid);
 	}
 	for message in node.receiver.try_iter() {
 		match message {
@@ -308,15 +350,4 @@ fn spawn_planet(mut commands: Commands, grids: Res<PlanetGridMap>) {
 	}
 
 	let _ = grids.grids.set(grid_map);
-}
-
-impl VoxelMassSource for ProceduralPlanetSource {
-	fn serves_mass(&self, grid: GridId) -> bool {
-		self.serves(grid)
-	}
-
-	fn grid_mass(&mut self, grid: GridId, _readers: &VoxelMassReaders) -> Option<MassPart> {
-		let tile = planet_tiles().get(self.tile_index(grid)?)?;
-		Some(MassPart { properties: planet_mass_properties(tile), error: MassError::ZERO })
-	}
 }

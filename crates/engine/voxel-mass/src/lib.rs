@@ -5,16 +5,14 @@ mod grid;
 mod inertia_tensor;
 mod marker;
 mod properties;
-mod source;
 mod voxel;
 
 pub use components::{BodyMassInitialized, CenterOfMass, Mass, RotationalInertia, VoxelMass};
 pub use edit::{GridEditMassAppExt, GridEditMassReaders, MassRange, edit_reservation_error};
-pub use grid::{GridMass, GridMassNode, GridMassParts, GridMassProperties, MassDelta, MassPart};
+pub use grid::{ChunkMassTransferred, GridMass, GridMassNode, GridMassParts, GridMassProperties, MassDelta, MassPart};
 pub use inertia_tensor::InertiaTensor;
 pub use marker::MarkerGridType;
 pub use properties::{BodyMassError, MassError, MassProperties};
-pub use source::{ChunkMassTransferred, MassChanges, VoxelMassNode, VoxelMassSource, VoxelMassSourceAppExt};
 pub use voxel::{VoxelMassAppExt, VoxelMassReaders, VoxelMassValue, mass_properties_of_voxels};
 
 use bevy::prelude::*;
