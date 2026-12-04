@@ -8,7 +8,7 @@ mod client;
 mod messages;
 mod server;
 
-pub(super) use client::ClientPresenceRegistry;
+pub(super) use client::{ClientPresenceEvent, ClientPresenceRegistry};
 pub(super) use messages::{PresenceCancel, PresenceLoad, PresenceLoaded, PresenceRequest};
 
 pub(super) struct PresencePlugin {

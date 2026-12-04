@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, atomic::{AtomicUsize, Ordering}};
 
 use bevy::prelude::*;
 use bile_math::NonZeroRegion;
@@ -19,10 +19,15 @@ pub struct SourceId(pub(crate) usize);
 /// ownership of the moment it was made.
 #[derive(Resource, Clone, Default)]
 pub struct VoxelOwnership {
+	next_id: Arc<AtomicUsize>,
 	grids: Arc<RwLock<FxHashMap<GridId, FxHashMap<IVec3, SourceId>>>>,
 }
 
 impl VoxelOwnership {
+	pub fn register_source(&self) -> SourceId {
+		SourceId(self.next_id.fetch_add(1, Ordering::Relaxed))
+	}
+
 	pub fn owner(&self, grid: GridId, chunk: IVec3) -> Option<SourceId> {
 		self.grids.read().unwrap().get(&grid)?.get(&chunk).copied()
 	}

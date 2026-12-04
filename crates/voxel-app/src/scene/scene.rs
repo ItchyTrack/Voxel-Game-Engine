@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use basic_voxel::{BasicVoxel, MarchingVoxel};
 use voxel_content::{
-	SdfSource, StreamingVoxels, VoxFileGrid, VoxFileSource, VoxelStoreSource,
+	SdfSourcePlugin, StreamingVoxels, VoxFileGrid, VoxFileSource, VoxFileSourcePlugin, VoxelStoreSource,
 };
 use voxel_data::grid::Grid;
 use voxel_data::voxels::VoxelType;
@@ -17,7 +17,6 @@ use voxel_mass::{RotationalInertia, VoxelMass, VoxelMassSourceAppExt};
 use voxel_physics::{
 	AngularVelocity, BallJoint, Impulses, IsStatic, RigidBody, VoxelPhysicsAppExt
 };
-use voxel_sources::{VoxelSourceNode, VoxelSourcesAppExt};
 
 use crate::voxel::spawn_grid::spawn_grid;
 
@@ -29,9 +28,11 @@ pub struct ScenePlugin;
 impl Plugin for ScenePlugin {
 	fn build(&self, app: &mut App) {
 		app
-			.add_grid_bound_voxel_source(SceneVoxFileSource::new())
-			.add_grid_bound_voxel_source(MarchingVoxFileSource::new())
-			.add_grid_bound_voxel_source(SdfSource::new())
+			.add_plugins((
+				VoxFileSourcePlugin::<BasicVoxel>::default(),
+				VoxFileSourcePlugin::<MarchingVoxel>::default(),
+				SdfSourcePlugin,
+			))
 			.add_voxel_mass_source::<SceneVoxFileSource>()
 			.add_voxel_mass_source::<MarchingVoxFileSource>()
 			.add_systems(Startup, setup_scene)
@@ -71,16 +72,15 @@ fn drive_orientation(
 
 fn setup_scene(
 	mut commands: Commands,
-	mut store: Single<&mut VoxelSourceNode<VoxelStoreSource>>,
+	mut store: Single<&mut VoxelStoreSource>,
 ) {
 	spawn_church(&mut commands);
 	spawn_sponza(&mut commands);
 	{
 		// spawn_ball_cluster(&mut commands, &store);
 		// spawn_bb8(&mut commands, &mut store, Vec3::new(0.0, 120.0, 0.0));
-		let store = store.source_mut();
-		spawn_bb8(&mut commands, store, Vec3::new(30.0, 120.0, 0.0));
-		spawn_bb8(&mut commands, store, Vec3::new(-30.0, 120.0, 0.0));
+		spawn_bb8(&mut commands, &mut store, Vec3::new(30.0, 120.0, 0.0));
+		spawn_bb8(&mut commands, &mut store, Vec3::new(-30.0, 120.0, 0.0));
 		// for x in 0..3 {
 		// 	for y in 0..2 {
 		// 		for z in 0..3 {

@@ -2,17 +2,23 @@ use std::collections::{HashMap, VecDeque};
 
 use bevy::log::warn;
 use bevy::prelude::*;
+use bile_data::streaming::api::StreamId;
+use bile_math::NonZeroRegion;
 use lightyear::prelude::{Client, EventSender, RemoteEvent};
 use voxel_data::grid::GridId;
-use voxel_sources::PresenceSink;
 use voxel_tasks::CancellationToken;
 
 use super::{PresenceCancel, PresenceLoad, PresenceLoaded, PresenceRequest};
 use crate::chunks::client_source::ClientChunkSource;
 use crate::chunks::request_id::{NetworkRequestId, NetworkRequestIdAllocator};
 
+pub(crate) enum ClientPresenceEvent {
+	Region(StreamId, NonZeroRegion),
+	Finished(StreamId),
+}
+
 struct PendingPresence {
-	sink: PresenceSink,
+	stream_id: StreamId,
 	grid: GridId,
 	cancellation: CancellationToken,
 }
@@ -23,18 +29,23 @@ pub(crate) struct ClientPresenceRegistry {
 	pending: HashMap<NetworkRequestId, PendingPresence>,
 	requests: VecDeque<PresenceRequest>,
 	cancellations: VecDeque<PresenceCancel>,
+	outgoing: Vec<ClientPresenceEvent>,
 }
 
 impl ClientPresenceRegistry {
 	pub(crate) fn request(
 		&mut self,
-		sink: PresenceSink,
+		stream_id: StreamId,
 		cancellation: CancellationToken,
 		grid: GridId,
 	) {
 		let id = self.ids.allocate();
-		self.pending.insert(id, PendingPresence { sink, grid, cancellation });
+		self.pending.insert(id, PendingPresence { stream_id, grid, cancellation });
 		self.requests.push_back(PresenceRequest { id, grid });
+	}
+
+	pub(crate) fn take_events(&mut self) -> Vec<ClientPresenceEvent> {
+		std::mem::take(&mut self.outgoing)
 	}
 
 	fn drain_cancelled(&mut self) {
@@ -56,22 +67,25 @@ impl ClientPresenceRegistry {
 			warn!(id=?load.id, expected=?pending.grid, actual=?load.grid, ?from, "ignoring mismatched remote presence payload");
 			return;
 		}
-		pending.sink.region(load.region);
+		let stream_id = pending.stream_id;
+		self.outgoing.push(ClientPresenceEvent::Region(stream_id, load.region));
 	}
 
-	// Dropping the sink finishes the stream
 	fn receive_loaded(&mut self, loaded: PresenceLoaded) {
 		let Some(pending) = self.pending.get(&loaded.id) else { return };
 		if pending.cancellation.is_cancelled() {
 			self.cancel(loaded.id);
 			return;
 		}
-		self.pending.remove(&loaded.id);
+		if let Some(pending) = self.pending.remove(&loaded.id) {
+			self.outgoing.push(ClientPresenceEvent::Finished(pending.stream_id));
+		}
 	}
 
 	fn cancel(&mut self, id: NetworkRequestId) {
-		if self.pending.remove(&id).is_some() {
+		if let Some(pending) = self.pending.remove(&id) {
 			self.cancellations.push_back(PresenceCancel { id });
+			self.outgoing.push(ClientPresenceEvent::Finished(pending.stream_id));
 		}
 	}
 }

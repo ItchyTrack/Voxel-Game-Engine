@@ -2,10 +2,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use bevy::{log::warn, math::IVec3};
+use bile_data::{DirtyState, streaming::api::StreamId};
 use bile_math::NonZeroRegion;
+use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_origin};
 use voxel_data::{compressed_voxels::CompressedVoxels, voxels::Voxels};
-use tile_data::{CHUNK_SIZE, chunk_origin};
-use voxel_sources::{VoxelRequest, VoxelSink};
+use voxel_sources::VoxelRequest;
 use voxel_tasks::CancellationToken;
 
 use super::super::{
@@ -34,8 +35,13 @@ enum PendingPayloads {
 	},
 }
 
+pub(crate) enum ClientVoxelEvent {
+	Voxels(StreamId, VoxelRegionResult),
+	Finished(StreamId),
+}
+
 struct PendingVoxels {
-	sink: VoxelSink,
+	stream_id: StreamId,
 	key: VoxelRequestKey,
 	cancellation: CancellationToken,
 	accepted_chunks: HashSet<IVec3>,
@@ -51,6 +57,7 @@ pub(crate) struct ClientLoadRegistry {
 	requests: VecDeque<VoxelLoadRequest>,
 	cancellations: VecDeque<VoxelLoadCancel>,
 	retries: VecDeque<VoxelLoadRetry>,
+	outgoing: Vec<ClientVoxelEvent>,
 }
 
 fn filter_accepted_chunks(
@@ -73,7 +80,7 @@ fn filter_accepted_chunks(
 impl ClientLoadRegistry {
 	pub(crate) fn request_voxels(
 		&mut self,
-		sink: VoxelSink,
+		stream_id: StreamId,
 		cancellation: CancellationToken,
 		request: VoxelRequest,
 		accepted_chunks: HashSet<IVec3>,
@@ -81,13 +88,17 @@ impl ClientLoadRegistry {
 		let id = self.ids.allocate();
 		let key = VoxelRequestKey { grid: request.grid, region: request.area, lod: request.lod, voxel_type: request.voxel_type };
 		self.pending.insert(id, PendingVoxels {
-			sink,
+			stream_id,
 			key,
 			cancellation,
 			accepted_chunks,
 			payloads: PendingPayloads::AwaitingManifest { payloads: HashMap::new() },
 		});
 		self.requests.push_back(VoxelLoadRequest { id, key });
+	}
+
+	pub(crate) fn take_events(&mut self) -> Vec<ClientVoxelEvent> {
+		std::mem::take(&mut self.outgoing)
 	}
 
 	pub(crate) fn drain_cancelled(&mut self) {
@@ -215,23 +226,28 @@ impl ClientLoadRegistry {
 			}
 		};
 		*received_flag = true;
-		if let Some(voxels) = filter_accepted_chunks(&pending.accepted_chunks, metadata.region, metadata.lod, voxels) {
-			pending.sink.voxels(metadata.region, metadata.lod, voxels);
+		let stream_id = pending.stream_id;
+		let event = filter_accepted_chunks(&pending.accepted_chunks, metadata.region, metadata.lod, voxels)
+			.map(|voxels| ClientVoxelEvent::Voxels(stream_id, VoxelRegionResult { area: metadata.region, lod: metadata.lod, voxels }));
+		let complete = received.iter().all(|received| *received);
+		if let Some(event) = event {
+			self.outgoing.push(event);
 		}
-		received.iter().all(|received| *received)
+		complete
 	}
 
-	// Dropping the sink finishes the stream
 	fn finish(&mut self, id: NetworkRequestId) {
 		let Some(pending) = self.pending.remove(&id) else { return };
 		self.retries.retain(|retry| retry.id != id);
 		self.loaded.insert(id, pending.cancellation);
+		self.outgoing.push(ClientVoxelEvent::Finished(pending.stream_id));
 	}
 
 	fn cancel(&mut self, id: NetworkRequestId) {
-		if self.pending.remove(&id).is_some() {
+		if let Some(pending) = self.pending.remove(&id) {
 			self.retries.retain(|retry| retry.id != id);
 			self.cancellations.push_back(VoxelLoadCancel { id });
+			self.outgoing.push(ClientVoxelEvent::Finished(pending.stream_id));
 		}
 	}
 }

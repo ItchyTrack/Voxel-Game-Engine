@@ -9,7 +9,7 @@ use voxel_mass::{
 	edit_reservation_error,
 };
 use voxel_sources::{
-	VoxelData, VoxelSourceChanged, VoxelSourceNode,
+	VoxelData, VoxelSourceChanged,
 	edit::{GridEdit, GridEditId, GridEditIdManager, GridGeneration, VoxelEdit},
 };
 
@@ -19,7 +19,7 @@ use super::{StoreAcquisitionNode, VoxelStoreSource, grid_store::ChunkOwnership};
 pub struct GridStoreEditApi<'w, 's> {
 	// The requester reaches every voxel source, the store too
 	store: ParamSet<'w, 's, (
-		Single<'w, 's, &'static mut VoxelSourceNode<VoxelStoreSource>>,
+		Single<'w, 's, &'static mut VoxelStoreSource>,
 		Requester<'w, 's, VoxelData>,
 	)>,
 	acquisitions: Single<'w, 's, (Entity, &'static mut StoreAcquisitionNode)>,
@@ -49,7 +49,7 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 		let (store_id, chunk_ownership): (_, Vec<_>) = {
 			let store = self.store.p0();
 			let chunk_ownership = chunks_in(affected_region)
-				.map(|chunk| (chunk, store.source().chunk_ownership(grid, chunk)))
+				.map(|chunk| (chunk, store.chunk_ownership(grid, chunk)))
 				.collect();
 			(store.id(), chunk_ownership)
 		};
@@ -102,7 +102,6 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 		}
 
 		let mut store = self.store.p0();
-		let store = store.source_mut();
 		store.set_mass_readers(self.voxel_mass_readers.clone());
 		for &chunk in &acquiring {
 			store.begin_acquisition(grid, chunk, voxel_type, previous_generation);

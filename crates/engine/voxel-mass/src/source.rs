@@ -7,12 +7,15 @@ use bile_data::{
 	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
 };
 use voxel_data::grid::GridId;
-use voxel_sources::{VoxelSource, VoxelSourceNode};
 
 use crate::{MassDelta, MassPart, MassProperties, GridMassParts, VoxelMassReaders};
 
 /// A source with mass. Each source's part of a grid's mass is the mass of what it owns.
-pub trait VoxelMassSource: VoxelSource {
+pub trait VoxelMassSource: Component<Mutability = bevy::ecs::component::Mutable> {
+	const OWNS_BY_DEFAULT: bool = true;
+
+	fn serves_mass(&self, grid: GridId) -> bool;
+
 	/// The source's part of the grid's mass, `None` while it is not known yet. A source that owns by default gives
 	/// the mass of everything it has of the grid, the mass of the chunks it gave away is taken out of it.
 	fn grid_mass(&mut self, grid: GridId, readers: &VoxelMassReaders) -> Option<MassPart>;
@@ -35,7 +38,7 @@ pub struct ChunkMassTransferred {
 	pub mass: MassProperties,
 }
 
-/// Produces the source's part of [`GridMassParts`]. It is on the entity of the source's [`VoxelSourceNode`].
+/// Produces the source's part of [`GridMassParts`]. Lives on the entity of source [`S`].
 #[derive(Component)]
 pub struct VoxelMassNode<S: VoxelMassSource> {
 	waiting: Vec<(StreamId, GridId, DirtyState)>,
@@ -61,18 +64,18 @@ impl<S: VoxelMassSource> gather::ProducingNodeAPI<GridMassParts> for VoxelMassNo
 }
 
 fn pass_source_mass<S: VoxelMassSource>(
-	node: Single<(Entity, &mut VoxelSourceNode<S>, &mut VoxelMassNode<S>)>,
+	node: Single<(Entity, &mut S, &mut VoxelMassNode<S>)>,
 	readers: Res<VoxelMassReaders>,
 	mut passer: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut source, mut mass) = node.into_inner();
 	let mass = &mut *mass;
 	mass.waiting.retain(|&(stream_id, grid, _)| {
-		if !source.source().serves(grid) {
+		if !source.serves_mass(grid) {
 			passer.finish(entity, stream_id, &grid);
 			return false;
 		}
-		let Some(mut part) = source.source_mut().grid_mass(grid, &readers) else { return true };
+		let Some(mut part) = source.grid_mass(grid, &readers) else { return true };
 		if let Some(&given_away) = mass.given_away.get(&grid) {
 			part.properties = part.properties.replaced([(given_away, MassProperties::ZERO)]);
 		}
@@ -84,7 +87,7 @@ fn pass_source_mass<S: VoxelMassSource>(
 
 // The mass a source that owns by default gave away is taken out of its part
 fn take_out_transferred_mass<S: VoxelMassSource>(
-	node: Single<(&VoxelSourceNode<S>, &mut VoxelMassNode<S>)>,
+	node: Single<(&S, &mut VoxelMassNode<S>)>,
 	mut transferred: MessageReader<ChunkMassTransferred>,
 	mut dirtier: gather::DataDirtier<GridMassParts>,
 ) {
@@ -92,7 +95,7 @@ fn take_out_transferred_mass<S: VoxelMassSource>(
 	if !S::OWNS_BY_DEFAULT { return; }
 	let tick = dirtier.current_tick();
 	for transferred in transferred.read() {
-		if !source.source().serves(transferred.grid) { continue; }
+		if !source.serves_mass(transferred.grid) { continue; }
 		let given_away = mass.given_away.entry(transferred.grid).or_insert(MassProperties::ZERO);
 		*given_away = given_away.add(transferred.mass);
 		dirtier.mark_dirty(&transferred.grid, tick, Some(&MassDelta { removed: transferred.mass, ..default() }));
@@ -100,11 +103,11 @@ fn take_out_transferred_mass<S: VoxelMassSource>(
 }
 
 fn dirty_source_mass<S: VoxelMassSource>(
-	mut source: Single<&mut VoxelSourceNode<S>, With<VoxelMassNode<S>>>,
+	mut source: Single<&mut S, With<VoxelMassNode<S>>>,
 	mut transferred: MessageWriter<ChunkMassTransferred>,
 	mut dirtier: gather::DataDirtier<GridMassParts>,
 ) {
-	let changes = source.source_mut().take_mass_changes();
+	let changes = source.take_mass_changes();
 	let tick = dirtier.current_tick();
 	for (grid, delta) in changes.deltas {
 		dirtier.mark_dirty(&grid, tick, Some(&delta));
@@ -113,14 +116,14 @@ fn dirty_source_mass<S: VoxelMassSource>(
 }
 
 pub trait VoxelMassSourceAppExt {
-	/// Adds the source's part of [`GridMassParts`] to its node. The source has to be added already.
+	/// Adds the source's part of [`GridMassParts`] to its node. The source has to be spawned already.
 	fn add_voxel_mass_source<S: VoxelMassSource>(&mut self) -> &mut Self;
 }
 
 impl VoxelMassSourceAppExt for App {
 	fn add_voxel_mass_source<S: VoxelMassSource>(&mut self) -> &mut Self {
 		let node = self.world_mut()
-			.query_filtered::<Entity, With<VoxelSourceNode<S>>>()
+			.query_filtered::<Entity, With<S>>()
 			.single(self.world())
 			.expect("the voxel source has to be added before its mass");
 		self.world_mut().entity_mut(node).insert(VoxelMassNode::<S>::default());

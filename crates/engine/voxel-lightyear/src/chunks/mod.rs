@@ -9,7 +9,7 @@ mod presence;
 mod request_id;
 mod voxel_load;
 
-use client_source::ClientChunkSource;
+use client_source::{ClientChunkSource, ClientChunkSourceNode};
 use edit_stream::EditStreamPlugin;
 use presence::PresencePlugin;
 use voxel_load::VoxelLoadPlugin;
@@ -26,11 +26,25 @@ pub struct ChunkSourcePlugin {
 impl Plugin for ChunkSourcePlugin {
 	fn build(&self, app: &mut App) {
 		if self.enable_client_chunk_source {
-			use voxel_sources::VoxelSourcesAppExt;
+			use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::gather::BileRegisterGather};
+			use voxel_sources::{VoxelData, VoxelOwnership, VoxelPresence, VoxelSourcesPlugin};
+
+			if !app.is_plugin_added::<VoxelSourcesPlugin>() {
+				app.add_plugins(VoxelSourcesPlugin);
+			}
+			let ownership = app.world().resource::<VoxelOwnership>().clone();
+			let id = ownership.register_source();
 			let client_chunk_source = ClientChunkSource::default();
-			app.insert_resource(client_chunk_source.clone())
-				.add_voxel_source(client_chunk_source)
-				.add_observer(client_source::register_remote_voxel_grid);
+			let node = ClientChunkSourceNode::new(id, ownership, &client_chunk_source);
+			app.insert_resource(client_chunk_source)
+				.register_producer_gather::<VoxelData, ClientChunkSourceNode>()
+				.register_producer_gather::<VoxelPresence, ClientChunkSourceNode>()
+				.add_observer(client_source::register_remote_voxel_grid)
+				.add_systems(BileDataSchedule, (
+					client_source::dirty_client_source.in_set(BileDataSystemSet::PropagateDirty),
+					client_source::pass_client_data.in_set(BileDataSystemSet::PassData),
+				));
+			app.world_mut().spawn((Name::new("ClientChunkSource"), node));
 		}
 
 		app.add_channel::<ClientToServerChannel>(ordered_reliable_channel())

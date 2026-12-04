@@ -1,16 +1,20 @@
 use std::sync::Arc;
 
 use bevy::math::{IVec3, UVec3};
+use bile_data::streaming::api::StreamId;
+use bile_math::NonZeroRegion;
+use crossbeam_channel::Sender;
 use rustc_hash::FxHashMap;
 use tile_data::{CHUNK_SIZE, chunk_origin};
-use bile_math::NonZeroRegion;
 use voxel_data::{
 	compressed_voxels::CompressedVoxels,
 	voxels::{VoxelTypeInfo, Voxels},
 };
 use voxel_mass::{MassError, MassProperties, VoxelMassReaders, mass_properties_of_voxels};
-use voxel_sources::{VoxelSink, edit::{GridEdit, GridGeneration}};
+use voxel_sources::edit::{GridEdit, GridGeneration};
 use voxel_tasks::CancellationToken;
+
+use super::voxel_store_source::StoreMessage;
 
 #[derive(Debug)]
 pub(crate) struct ChunkVersion {
@@ -71,7 +75,8 @@ impl StoredChunk {
 }
 
 pub(crate) struct ServingRequest {
-	pub(crate) sink: VoxelSink,
+	pub(crate) stream_id: StreamId,
+	pub(crate) sender: Sender<StoreMessage>,
 	pub(crate) cancellation: CancellationToken,
 	pub(crate) chunks: Vec<(IVec3, Option<Arc<ChunkVersion>>)>,
 }

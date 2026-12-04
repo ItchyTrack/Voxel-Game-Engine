@@ -1,14 +1,20 @@
 use std::sync::Arc;
 
-use bevy::{math::{IVec2, IVec3, Vec3}, prelude::Component};
-
-use rustc_hash::FxHashMap;
-use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
-use voxel_trees::sdf::Sdf;
-use voxel_sources::{GridBoundSource, PresenceSink, SourceRequest, VoxelSink, VoxelSource};
+use bevy::prelude::*;
+use bile_data::{
+	BileDataSchedule, BileDataSystemSet, DirtyState, Request,
+	cancel_range::in_cancel_range,
+	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
+};
 use bile_math::NonZeroRegion;
-use tile_data::{CHUNK_SIZE, chunk_aligned, chunk_origin, chunk_region};
-use voxel_tasks::AsyncPriorityTaskPool;
+use bile_tiles::TileIndex;
+use crossbeam_channel::{Receiver, Sender};
+use rustc_hash::{FxHashMap, FxHashSet};
+use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_origin, chunk_region};
+use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
+use voxel_sources::{SourceId, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSourceChanged, VoxelSourcesPlugin};
+use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
+use voxel_trees::sdf::Sdf;
 
 /// Procedural SDF contract used by [`SdfSource`].
 ///
@@ -38,10 +44,63 @@ impl Default for SdfSourceOptions {
 	}
 }
 
+enum SdfMessage {
+	Voxels(StreamId, VoxelRegionResult),
+	Finished(StreamId),
+}
+
+struct FinishGuard {
+	stream_id: StreamId,
+	sender: Sender<SdfMessage>,
+}
+
+impl Drop for FinishGuard {
+	fn drop(&mut self) {
+		let _ = self.sender.send(SdfMessage::Finished(self.stream_id));
+	}
+}
+
+struct SdfStream {
+	request: VoxelRequest,
+	allowed_tick: DirtyState,
+	cancellation: CancellationToken,
+	dirty_state: DirtyState,
+	finished: bool,
+}
+
 /// Generates the voxels of the grids with an [`SdfGrid`].
-#[derive(Default)]
+#[derive(Component)]
 pub struct SdfSource {
+	id: SourceId,
+	ownership: VoxelOwnership,
 	bindings: FxHashMap<GridId, SdfGrid>,
+	sender: Sender<SdfMessage>,
+	receiver: Receiver<SdfMessage>,
+	streams: FxHashMap<StreamId, SdfStream>,
+	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
+	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
+	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+}
+
+#[derive(Default)]
+pub struct SdfSourcePlugin;
+
+impl Plugin for SdfSourcePlugin {
+	fn build(&self, app: &mut App) {
+		if !app.is_plugin_added::<VoxelSourcesPlugin>() {
+			app.add_plugins(VoxelSourcesPlugin);
+		}
+		let ownership = app.world().resource::<VoxelOwnership>().clone();
+		let id = ownership.register_source();
+		app.world_mut().spawn((Name::new("SdfSource"), SdfSource::with_ownership(id, ownership)));
+		app.register_producer_gather::<VoxelData, SdfSource>()
+			.register_producer_gather::<VoxelPresence, SdfSource>()
+			.add_systems(PreUpdate, sync_sdf_bindings)
+			.add_systems(BileDataSchedule, (
+				dirty_sdf_source.in_set(BileDataSystemSet::PropagateDirty),
+				pass_sdf_data.in_set(BileDataSystemSet::PassData),
+			));
+	}
 }
 
 /// The SDF a grid's voxels are generated from.
@@ -63,7 +122,24 @@ impl SdfGrid {
 
 impl SdfSource {
 	pub fn new() -> Self {
-		Self::default()
+		let ownership = VoxelOwnership::default();
+		let id = ownership.register_source();
+		Self::with_ownership(id, ownership)
+	}
+
+	fn with_ownership(id: SourceId, ownership: VoxelOwnership) -> Self {
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		Self {
+			id,
+			ownership,
+			bindings: FxHashMap::default(),
+			sender,
+			receiver,
+			streams: FxHashMap::default(),
+			by_params: FxHashMap::default(),
+			requests: FxHashMap::default(),
+			pending_presence: Vec::new(),
+		}
 	}
 
 	fn binding(&self, grid: GridId) -> Option<SdfGrid> {
@@ -78,35 +154,73 @@ impl SdfSource {
 		let (region_min, region_max) = (region.min().as_vec3(), region.end().as_vec3());
 		region_min.cmplt(bounds_max).all() && region_max.cmpgt(bounds_min).all()
 	}
+
+	fn dirty_region(&mut self, grid: GridId, region: NonZeroRegion, tick: u64, voxels: &mut gather::DataDirtier<VoxelData>) {
+		let mut overlapping = Vec::new();
+		if let Some(index) = self.requests.get(&grid) {
+			index.for_each_overlapping(region, |request| overlapping.push(request));
+		}
+		for request in overlapping {
+			let mut dirtied_finished = false;
+			for stream_id in self.by_params.get(&request).into_iter().flatten() {
+				if let Some(stream) = self.streams.get_mut(stream_id) {
+					if stream.finished {
+						dirtied_finished = true;
+					} else {
+						stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
+					}
+				}
+			}
+			if dirtied_finished {
+				voxels.mark_dirty(&request, tick, None);
+			}
+		}
+	}
+
+	fn remove_stream(&mut self, stream_id: StreamId) {
+		let Some(stream) = self.streams.remove(&stream_id) else { return };
+		stream.cancellation.cancel();
+		let Some(streams) = self.by_params.get_mut(&stream.request) else { return };
+		streams.remove(&stream_id);
+		if !streams.is_empty() { return; }
+		self.by_params.remove(&stream.request);
+		if let Some(index) = self.requests.get_mut(&stream.request.grid) {
+			index.remove(stream.request);
+			if index.is_empty() { self.requests.remove(&stream.request.grid); }
+		}
+	}
 }
 
-impl GridBoundSource for SdfSource {
-	type Binding = SdfGrid;
-
-	fn bind(&mut self, grid: GridId, binding: SdfGrid) {
-		self.bindings.insert(grid, binding);
+impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
+	fn cost(&self, request: &Request<VoxelData>) -> Option<f32> {
+		self.bindings.contains_key(&request.params.grid).then_some(1.0)
 	}
 
-	fn unbind(&mut self, grid: GridId) {
-		self.bindings.remove(&grid);
-	}
-}
+	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
+		let params = request.params;
+		let cancellation = CancellationToken::new();
+		self.streams.insert(stream_id, SdfStream {
+			request: params,
+			allowed_tick: request.allowed_tick,
+			cancellation: cancellation.clone(),
+			dirty_state: DirtyState::UpToDate,
+			finished: false,
+		});
+		self.by_params.entry(params).or_default().insert(stream_id);
+		self.requests.entry(params.grid).or_default().insert(params);
 
-impl VoxelSource for SdfSource {
-	fn serves(&self, grid: GridId) -> bool {
-		self.bindings.contains_key(&grid)
-	}
-
-	fn request_voxels(&mut self, request: SourceRequest, sink: VoxelSink) {
-		let SourceRequest { request, owned_chunks, cancellation } = request;
-		let Some(binding) = self.binding(request.grid) else { return };
-		let owned_chunks: Vec<_> = owned_chunks.into_iter()
+		let guard = FinishGuard { stream_id, sender: self.sender.clone() };
+		let Some(binding) = self.binding(params.grid) else { return };
+		let owned_chunks: Vec<_> = self.ownership
+			.owned_chunks(self.id, true, params.grid, params.area)
+			.into_iter()
 			.filter(|&chunk| Self::might_intersect_region(&binding, chunk_region(chunk)))
 			.collect();
 		if owned_chunks.is_empty() { return; }
-		let (region, lod, voxel_type) = (request.area, request.lod, request.voxel_type);
+		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
 
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
+			let _guard = guard;
 			let _span = bevy::log::info_span!("SdfSource build").entered();
 			let step = step_for_lod(lod);
 			let sample_radius = sample_radius(binding.options, step);
@@ -147,17 +261,90 @@ impl VoxelSource for SdfSource {
 				}
 			}
 			if !cancellation.is_cancelled() && let Some(voxels) = merged {
-				sink.voxels(region, lod, voxels);
+				let _ = _guard.sender.send(SdfMessage::Voxels(stream_id, VoxelRegionResult { area: region, lod, voxels }));
 			}
 		});
 	}
 
-	fn request_presence(&mut self, grid: GridId, sink: PresenceSink) {
-		if let Some(binding) = self.binding(grid)
+	fn cancel(&mut self, params: &VoxelRequest, latest: DirtyState, oldest: Option<u64>) {
+		let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
+			.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+			.copied()
+			.collect();
+		for stream in cancelled {
+			self.remove_stream(stream);
+		}
+	}
+}
+
+impl gather::ProducingNodeAPI<VoxelPresence> for SdfSource {
+	fn cost(&self, request: &Request<VoxelPresence>) -> Option<f32> {
+		self.bindings.contains_key(&request.params).then_some(1.0)
+	}
+
+	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
+		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
+	}
+
+	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_presence.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	}
+}
+
+fn sync_sdf_bindings(
+	mut node: Single<&mut SdfSource>,
+	bound: Query<(Entity, &SdfGrid), Changed<SdfGrid>>,
+	mut unbound: RemovedComponents<SdfGrid>,
+) {
+	for grid in unbound.read() {
+		node.bindings.remove(&grid);
+	}
+	for (grid, binding) in &bound {
+		node.bindings.insert(grid, binding.clone());
+	}
+}
+
+fn dirty_sdf_source(
+	mut node: Single<&mut SdfSource>,
+	mut changes: MessageReader<VoxelSourceChanged>,
+	mut voxels: gather::DataDirtier<VoxelData>,
+) {
+	let node = &mut *node;
+	let tick = voxels.current_tick();
+	for change in changes.read() {
+		if change.source.is_none_or(|source| source == node.id) {
+			node.dirty_region(change.grid, change.region, tick, &mut voxels);
+		}
+	}
+}
+
+fn pass_sdf_data(
+	node: Single<(Entity, &mut SdfSource)>,
+	mut voxels: gather::DataPasser<VoxelData>,
+	mut presence: gather::DataPasser<VoxelPresence>,
+) {
+	let (entity, mut node) = node.into_inner();
+	let node = &mut *node;
+	for (stream_id, grid, _) in std::mem::take(&mut node.pending_presence) {
+		if let Some(binding) = node.binding(grid)
 			&& let Some((bounds_min, bounds_max)) = binding.sdf.bounds()
-			&& bounds_min.cmplt(bounds_max).all() {
-			if let Some(region) = NonZeroRegion::from_min_end(bounds_min.floor().as_ivec3(), bounds_max.ceil().as_ivec3()) {
-				sink.region(chunk_aligned(region));
+			&& bounds_min.cmplt(bounds_max).all()
+			&& let Some(region) = NonZeroRegion::from_min_end(bounds_min.floor().as_ivec3(), bounds_max.ceil().as_ivec3())
+		{
+			presence.push(entity, stream_id, &grid, DirtyState::UpToDate, chunk_aligned(region));
+		}
+		presence.finish(entity, stream_id, &grid);
+	}
+	for message in node.receiver.try_iter() {
+		match message {
+			SdfMessage::Voxels(stream_id, result) => {
+				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
+				voxels.push(entity, stream_id, &stream.request, stream.dirty_state, Arc::new(result));
+			}
+			SdfMessage::Finished(stream_id) => {
+				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
+				stream.finished = true;
+				voxels.finish(entity, stream_id, &stream.request);
 			}
 		}
 	}
@@ -165,6 +352,12 @@ impl VoxelSource for SdfSource {
 
 pub fn sdf_source() -> SdfSource {
 	SdfSource::new()
+}
+
+impl Default for SdfSource {
+	fn default() -> Self {
+		Self::new()
+	}
 }
 
 fn sample_radius(options: SdfSourceOptions, step: u32) -> f32 {

@@ -5,20 +5,17 @@ edition = "2024"
 
 [features]
 default = []
-tracy = ["tracy-client/enable"]
+tracy = []
 
 [dependencies]
 bevy = { workspace = true }
-crossbeam-channel = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 futures = { workspace = true }
-tracy-client = { workspace = true }
 typetag = "0.2"
 bile-math = { workspace = true }
 bile-data = { workspace = true }
 bile-tiles = { workspace = true }
-bevy-trait-query = { workspace = true }
 voxel-trees = { workspace = true }
 voxel-data = { workspace = true }
 voxel-tasks = { workspace = true }

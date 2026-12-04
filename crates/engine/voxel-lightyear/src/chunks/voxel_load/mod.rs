@@ -8,7 +8,7 @@ mod client;
 mod messages;
 mod server;
 
-pub(super) use client::ClientLoadRegistry;
+pub(super) use client::{ClientLoadRegistry, ClientVoxelEvent};
 use messages::{
 	VoxelLoadCancel,
 	VoxelLoadManifest,

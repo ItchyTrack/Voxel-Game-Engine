@@ -4,7 +4,7 @@ use lightyear::prelude::{Client, EventSender, RemoteEvent};
 
 mod registry;
 
-pub(crate) use registry::ClientLoadRegistry;
+pub(crate) use registry::{ClientLoadRegistry, ClientVoxelEvent};
 
 use super::{
 	VoxelLoadCancel,
