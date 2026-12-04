@@ -2,7 +2,7 @@ use bevy::{math::{DMat3, DVec3}, prelude::*};
 use tracy_client::span;
 use bile_math::NonZeroRegion;
 use tile_data::{CHUNK_SIZE, chunk_origin};
-use voxel_data::voxels::{VoxelType, Voxels};
+use voxel_data::voxels::{VoxelRef, VoxelType, Voxels};
 use voxel_mass::{CenterOfMass, InertiaTensor, Mass, MassProperties, RotationalInertia};
 use voxel_tasks::CancellationToken;
 
@@ -32,27 +32,201 @@ pub(super) fn build_planet_region<V: VoxelType>(
 	let _zone = span!("planet build region");
 	let tile = planet_tiles().get(tile_index)?;
 	let step = 1i32 << lod as u32;
+	let extent = CHUNK_SIZE as usize / step as usize;
+	let voxel = sample(IVec3::ZERO);
+	let voxel_ref = voxel.get_ref();
 
-	let mut areas = Vec::new();
+	let mut areas: Vec<(UVec3, UVec3, VoxelRef<'_>)> = Vec::new();
 
 	for &chunk in chunks {
 		if cancellation.is_cancelled() { return None; }
 		let origin = chunk_origin(chunk);
-		let chunk_offset = (origin - region.min()) / step;
-		for_each_shape_column(tile, origin, step, |x, y, z0, z1| {
-			let pos = chunk_offset + IVec3::new(x, y, z0);
-			let size = UVec3::new(1, 1, (z1 - z0) as u32);
-			areas.push((pos.as_uvec3(), size, sample(IVec3::new(x, y, z0))));
-		});
+		let chunk_offset = ((origin - region.min()) / step).as_uvec3();
+		if extent <= 2 {
+			for_each_shape_column(tile, origin, step, |x, y, z0, z1| {
+				let pos = chunk_offset + UVec3::new(x as u32, y as u32, z0 as u32);
+				let size = UVec3::new(1, 1, (z1 - z0) as u32);
+				areas.push((pos, size, voxel_ref));
+			});
+			continue;
+		}
+
+		emit_chunk_boxes(tile, origin, step, extent, chunk_offset, voxel_ref, &mut areas);
 	}
 
 	if areas.is_empty() {
 		return None;
 	}
-	let area_refs: Vec<_> = areas.iter().map(|(pos, size, voxel)| (*pos, *size, voxel.get_ref())).collect();
 	let mut voxels = Voxels::new::<V>();
-	voxels.add_areas(&area_refs);
+	voxels.add_areas(&areas);
 	Some(voxels)
+}
+
+fn emit_chunk_boxes<'a>(
+	tile: &PlanetTile,
+	origin: IVec3,
+	step: i32,
+	extent: usize,
+	chunk_offset: UVec3,
+	voxel_ref: VoxelRef<'a>,
+	areas: &mut Vec<(UVec3, UVec3, VoxelRef<'a>)>,
+) {
+	const MAX_EXTENT: usize = CHUNK_SIZE as usize;
+	let mut z0s = [extent as u8; MAX_EXTENT * MAX_EXTENT];
+	let mut z1s = [0u8; MAX_EXTENT * MAX_EXTENT];
+	let mut chunk_non_empty = 0usize;
+	let mut chunk_min_z0 = u8::MAX;
+	let mut chunk_max_z0 = 0u8;
+	let mut chunk_min_z1 = u8::MAX;
+	let mut chunk_max_z1 = 0u8;
+
+	for_each_shape_column(tile, origin, step, |x, y, z0, z1| {
+		let idx = x as usize + y as usize * extent;
+		let z0 = z0 as u8;
+		let z1 = z1 as u8;
+		z0s[idx] = z0;
+		z1s[idx] = z1;
+		chunk_non_empty += 1;
+		chunk_min_z0 = chunk_min_z0.min(z0);
+		chunk_max_z0 = chunk_max_z0.max(z0);
+		chunk_min_z1 = chunk_min_z1.min(z1);
+		chunk_max_z1 = chunk_max_z1.max(z1);
+	});
+
+	if chunk_non_empty == 0 { return; }
+
+	let mut push_box = |x: usize, y: usize, z: usize, w: usize, h: usize, d: usize| {
+		areas.push((
+			chunk_offset + UVec3::new(x as u32, y as u32, z as u32),
+			UVec3::new(w as u32, h as u32, d as u32),
+			voxel_ref,
+		));
+	};
+
+	if chunk_non_empty == extent * extent && chunk_min_z0 == chunk_max_z0 && chunk_min_z1 == chunk_max_z1 {
+		push_box(0, 0, chunk_min_z0 as usize, extent, extent, (chunk_min_z1 - chunk_min_z0) as usize);
+		return;
+	}
+
+	if extent >= 16 {
+		for by in (0..extent).step_by(16) {
+			for bx in (0..extent).step_by(16) {
+				let mut non_empty = 0usize;
+				let mut min_z0 = u8::MAX;
+				let mut max_z0 = 0u8;
+				let mut min_z1 = u8::MAX;
+				let mut max_z1 = 0u8;
+				for y in by..by + 16 {
+					let row = y * extent;
+					for x in bx..bx + 16 {
+						let z0 = z0s[row + x];
+						let z1 = z1s[row + x];
+						if z0 < z1 {
+							non_empty += 1;
+							min_z0 = min_z0.min(z0);
+							max_z0 = max_z0.max(z0);
+							min_z1 = min_z1.min(z1);
+							max_z1 = max_z1.max(z1);
+						}
+					}
+				}
+				if non_empty == 0 { continue; }
+				if non_empty == 256 && min_z0 == max_z0 && min_z1 == max_z1 {
+					push_box(bx, by, min_z0 as usize, 16, 16, (min_z1 - min_z0) as usize);
+					continue;
+				}
+				let bz = if non_empty == 256 { (max_z0 + 15) & !15 } else { extent as u8 };
+				let bz_end = if non_empty == 256 { min_z1 & !15 } else { 0 };
+				if bz < bz_end {
+					push_box(bx, by, bz as usize, 16, 16, (bz_end - bz) as usize);
+					for sy in (by..by + 16).step_by(4) {
+						for sx in (bx..bx + 16).step_by(4) {
+							emit_4x4_band(&z0s, &z1s, extent, sx, sy, 0, bz, &mut push_box);
+							emit_4x4_band(&z0s, &z1s, extent, sx, sy, bz_end, extent as u8, &mut push_box);
+						}
+					}
+				} else {
+					for sy in (by..by + 16).step_by(4) {
+						for sx in (bx..bx + 16).step_by(4) {
+							emit_4x4_band(&z0s, &z1s, extent, sx, sy, 0, extent as u8, &mut push_box);
+						}
+					}
+				}
+			}
+		}
+	} else {
+		for sy in (0..extent).step_by(4) {
+			for sx in (0..extent).step_by(4) {
+				emit_4x4_band(&z0s, &z1s, extent, sx, sy, 0, extent as u8, &mut push_box);
+			}
+		}
+	}
+}
+
+fn emit_4x4_band(
+	z0s: &[u8],
+	z1s: &[u8],
+	extent: usize,
+	sx: usize,
+	sy: usize,
+	clamp_z0: u8,
+	clamp_z1: u8,
+	push_box: &mut impl FnMut(usize, usize, usize, usize, usize, usize),
+) {
+	if clamp_z0 >= clamp_z1 { return; }
+	let mut non_empty = 0usize;
+	let mut min_lo = u8::MAX;
+	let mut max_lo = 0u8;
+	let mut min_hi = u8::MAX;
+	let mut max_hi = 0u8;
+	for y in sy..sy + 4 {
+		let row = y * extent;
+		for x in sx..sx + 4 {
+			let lo = z0s[row + x].max(clamp_z0);
+			let hi = z1s[row + x].min(clamp_z1);
+			if lo < hi {
+				non_empty += 1;
+				min_lo = min_lo.min(lo);
+				max_lo = max_lo.max(lo);
+				min_hi = min_hi.min(hi);
+				max_hi = max_hi.max(hi);
+			}
+		}
+	}
+	if non_empty == 0 { return; }
+	if non_empty == 16 && min_lo == max_lo && min_hi == max_hi {
+		push_box(sx, sy, min_lo as usize, 4, 4, (min_hi - min_lo) as usize);
+		return;
+	}
+	let cz = if non_empty == 16 { (max_lo + 3) & !3 } else { clamp_z1 };
+	let cz_end = if non_empty == 16 { min_hi & !3 } else { clamp_z0 };
+	if cz < cz_end {
+		push_box(sx, sy, cz as usize, 4, 4, (cz_end - cz) as usize);
+		for y in sy..sy + 4 {
+			let row = y * extent;
+			for x in sx..sx + 4 {
+				let lo = z0s[row + x].max(clamp_z0);
+				let hi = z1s[row + x].min(clamp_z1);
+				if lo < cz {
+					push_box(x, y, lo as usize, 1, 1, (cz - lo) as usize);
+				}
+				if cz_end < hi {
+					push_box(x, y, cz_end as usize, 1, 1, (hi - cz_end) as usize);
+				}
+			}
+		}
+		return;
+	}
+	for y in sy..sy + 4 {
+		let row = y * extent;
+		for x in sx..sx + 4 {
+			let lo = z0s[row + x].max(clamp_z0);
+			let hi = z1s[row + x].min(clamp_z1);
+			if lo < hi {
+				push_box(x, y, lo as usize, 1, 1, (hi - lo) as usize);
+			}
+		}
+	}
 }
 
 pub(super) fn planet_mass_properties(tile: &PlanetTile) -> MassProperties {
