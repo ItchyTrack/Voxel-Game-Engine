@@ -1,6 +1,5 @@
 use std::{
 	any::TypeId,
-	collections::{HashMap, HashSet},
 	marker::PhantomData,
 	sync::Arc,
 };
@@ -18,6 +17,7 @@ use bile_data::{
 	streaming::api::{Requester, RequesterAPI, SimpleRequesterAPI, StreamId},
 };
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
+use rustc_hash::{FxHashMap, FxHashSet};
 use voxel_data::grid::GridId;
 use voxel_sources::{Gathered, StreamGatherer, VoxelData, VoxelRegion, VoxelRequest, edit::VoxelEdit};
 
@@ -69,8 +69,9 @@ pub struct VoxelTileNode<B: VoxelTileBuilder> {
 	builder: Arc<B>,
 	events: Vec<TileNodeEvent>,
 	voxels: StreamGatherer<VoxelData>,
-	tiles: HashMap<TileParams, TileState<B::Output>>,
-	tiles_by_voxels: HashMap<VoxelRequest, HashSet<TileParams>>,
+	tiles: FxHashMap<TileParams, TileState<B::Output>>,
+	tiles_by_voxels: FxHashMap<VoxelRequest, FxHashSet<TileParams>>,
+	building: FxHashSet<TileParams>,
 	dirtied: Vec<(TileParams, Option<VoxelEdit>)>,
 }
 
@@ -80,8 +81,9 @@ impl<B: VoxelTileBuilder> VoxelTileNode<B> {
 			builder: Arc::new(builder),
 			events: Vec::new(),
 			voxels: StreamGatherer::default(),
-			tiles: HashMap::new(),
-			tiles_by_voxels: HashMap::new(),
+			tiles: FxHashMap::default(),
+			tiles_by_voxels: FxHashMap::default(),
+			building: FxHashSet::default(),
 			dirtied: Vec::new(),
 		}
 	}
@@ -91,6 +93,7 @@ impl<B: VoxelTileBuilder> VoxelTileNode<B> {
 		state.waiting = false;
 		let builder = self.builder.clone();
 		state.build = Some(AsyncComputeTaskPool::get().spawn(async move { builder.build(tile.0, tile.1, &voxels) }));
+		self.building.insert(tile);
 	}
 
 	// The voxels are requested again for every tile that uses them, the delivered ones are gone
@@ -98,6 +101,7 @@ impl<B: VoxelTileBuilder> VoxelTileNode<B> {
 		for tile in self.tiles_by_voxels.get(&voxels).into_iter().flatten() {
 			let Some(state) = self.tiles.get_mut(tile) else { continue };
 			state.build = None;
+			self.building.remove(tile);
 			state.waiting = true;
 		}
 		self.voxels.request_fresh(requester, entity, voxels);
@@ -166,6 +170,7 @@ fn update_voxel_tiles<B: VoxelTileBuilder>(
 				node.voxels.request_fresh(&mut requester, entity, voxels);
 			}
 			TileNodeEvent::Cancel(tile) => {
+				node.building.remove(&tile);
 				let Some(state) = node.tiles.remove(&tile) else { continue };
 				let Some(tiles) = node.tiles_by_voxels.get_mut(&state.voxels) else { continue };
 				tiles.remove(&tile);
@@ -208,9 +213,13 @@ fn update_voxel_tiles<B: VoxelTileBuilder>(
 		}
 	}
 
-	for (&tile, state) in &mut node.tiles {
+	for tile in std::mem::take(&mut node.building) {
+		let Some(state) = node.tiles.get_mut(&tile) else { continue };
 		let Some(build) = &mut state.build else { continue };
-		let Some(output) = check_ready(build) else { continue };
+		let Some(output) = check_ready(build) else {
+			node.building.insert(tile);
+			continue;
+		};
 		state.build = None;
 		state.passed = true;
 		passer.pass_data(entity, &tile, DirtyState::UpToDate, output);
@@ -230,7 +239,7 @@ fn dirty_voxel_tiles<B: VoxelTileBuilder>(
 }
 
 #[derive(Resource, Default)]
-struct RegisteredTileBuilders(HashSet<TypeId>);
+struct RegisteredTileBuilders(FxHashSet<TypeId>);
 
 pub trait TileBuilderAppExt {
 	fn register_tile_builder<B: VoxelTileBuilder>(&mut self, builder: B) -> &mut Self;
