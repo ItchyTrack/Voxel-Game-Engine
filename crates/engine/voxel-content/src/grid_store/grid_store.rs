@@ -1,6 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use bevy::math::{IVec3, UVec3};
+use rustc_hash::FxHashMap;
 use tile_data::{CHUNK_SIZE, chunk_origin};
 use bile_math::NonZeroRegion;
 use voxel_data::{
@@ -8,7 +9,7 @@ use voxel_data::{
 	voxels::{VoxelTypeInfo, Voxels},
 };
 use voxel_mass::{MassError, MassProperties, VoxelMassReaders, mass_properties_of_voxels};
-use voxel_sources::{RequestId, edit::{GridEdit, GridGeneration}};
+use voxel_sources::{VoxelSink, edit::{GridEdit, GridGeneration}};
 use voxel_tasks::CancellationToken;
 
 #[derive(Debug)]
@@ -35,7 +36,7 @@ impl ChunkVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChunkOwnership {
 	Owned,
-	Acquiring(RequestId),
+	Acquiring,
 	Unowned,
 }
 
@@ -70,15 +71,14 @@ impl StoredChunk {
 }
 
 pub(crate) struct ServingRequest {
-	pub(crate) request_id: RequestId,
+	pub(crate) sink: VoxelSink,
 	pub(crate) cancellation: CancellationToken,
-	pub(crate) generation: GridGeneration,
 	pub(crate) chunks: Vec<(IVec3, Option<Arc<ChunkVersion>>)>,
 }
 
 #[derive(Default)]
 pub struct GridStore {
-	chunks: HashMap<IVec3, StoredChunk>,
+	chunks: FxHashMap<IVec3, StoredChunk>,
 	waiting_requests: Vec<ServingRequest>,
 }
 
@@ -104,23 +104,9 @@ impl GridStore {
 		self.chunks.get(&chunk).map_or(ChunkOwnership::Unowned, |chunk| chunk.ownership)
 	}
 
-	pub(crate) fn acquire(&mut self, chunk: IVec3) {
-		let stored = self.chunks.entry(chunk).or_insert_with(|| StoredChunk::new(ChunkOwnership::Owned));
-		stored.ownership = ChunkOwnership::Owned;
-		if stored.versions.is_empty() {
-			stored.push_version(ChunkVersion::empty(GridGeneration::default()));
-		}
-	}
-
-	pub(crate) fn begin_acquiring(&mut self, chunk: IVec3, request_id: RequestId) {
-		let stored = self.chunks.entry(chunk).or_insert_with(|| StoredChunk::new(ChunkOwnership::Acquiring(request_id)));
-		stored.ownership = ChunkOwnership::Acquiring(request_id);
-	}
-
-	pub(crate) fn relinquish(&mut self, chunk: IVec3) {
-		if let Some(stored) = self.chunks.get_mut(&chunk) {
-			stored.ownership = ChunkOwnership::Unowned;
-		}
+	pub(crate) fn begin_acquiring(&mut self, chunk: IVec3) {
+		let stored = self.chunks.entry(chunk).or_insert_with(|| StoredChunk::new(ChunkOwnership::Acquiring));
+		stored.ownership = ChunkOwnership::Acquiring;
 	}
 
 	pub(crate) fn get_chunk(&self, chunk: IVec3) -> Option<Arc<ChunkVersion>> {
@@ -130,7 +116,6 @@ impl GridStore {
 	pub(crate) fn complete_acquisition(
 		&mut self,
 		chunk: IVec3,
-		request_id: RequestId,
 		baseline_generation: GridGeneration,
 		baseline: Option<&Voxels>,
 		voxel_type: VoxelTypeInfo,
@@ -152,7 +137,7 @@ impl GridStore {
 			current = stored.push_version(ChunkVersion::from_voxels(*generation, &after));
 			mass_updates.push((before_mass, after_mass, *reserved_error));
 		}
-		if stored.ownership == ChunkOwnership::Acquiring(request_id) {
+		if stored.ownership == ChunkOwnership::Acquiring {
 			stored.ownership = ChunkOwnership::Owned;
 		}
 		mass_updates
@@ -195,7 +180,7 @@ impl GridStore {
 			let mut waiting = false;
 			for (chunk, version) in &mut request.chunks {
 				if version.is_some() { continue; }
-				if matches!(self.ownership(*chunk), ChunkOwnership::Acquiring(_)) {
+				if self.ownership(*chunk) == ChunkOwnership::Acquiring {
 					waiting = true;
 				} else {
 					*version = self.get_chunk(*chunk);
@@ -222,6 +207,6 @@ fn edited_chunk_voxels(
 	chunk_voxels
 }
 
-fn chunk_mass(readers: &VoxelMassReaders, chunk: IVec3, voxels: &Voxels) -> MassProperties {
+pub(crate) fn chunk_mass(readers: &VoxelMassReaders, chunk: IVec3, voxels: &Voxels) -> MassProperties {
 	mass_properties_of_voxels(readers, voxels, chunk_origin(chunk)).unwrap_or(MassProperties::ZERO)
 }

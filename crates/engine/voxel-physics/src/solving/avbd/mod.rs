@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 use num::Zero;
+use rustc_hash::FxBuildHasher;
 use voxel_data::grid::Grid;
 use voxel_mass::{CenterOfMass, Mass, RotationalInertia};
 
@@ -78,7 +79,7 @@ fn solve_physics(
 	let dt = time.delta_secs();
 	if dt <= 0.0 { return; }
 
-	let mut solver_bodies: SparseSet<PhysicsBodyId, SolverBody> = SparseSet::with_capacity(bodies.iter().count());
+	let mut solver_bodies: SparseSet<PhysicsBodyId, SolverBody> = SparseSet::with_capacity_and_hasher(bodies.iter().count(), FxBuildHasher::default());
 	for (entity, transform, integrated_center_of_mass_transform, velocity, angular_velocity, mass, inertia, com, is_static) in bodies.iter() {
 		let mut body = SolverBody::new();
 		body.transform = *transform;

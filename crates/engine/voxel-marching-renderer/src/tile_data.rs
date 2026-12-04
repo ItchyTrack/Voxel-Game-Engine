@@ -41,7 +41,7 @@ impl VoxelTileBuilder for MarchingTileBuilder {
 		VoxelRequest { grid, area: padded_area(key.region), lod: key.lod, voxel_type: Some(MarchingVoxel::TYPE_INFO.id) }
 	}
 
-	fn build(&self, _grid: GridId, key: TileKey, inputs: &[VoxelRegionResult]) -> Option<MarchingTileData> {
+	fn build(&self, _grid: GridId, key: TileKey, inputs: &[std::sync::Arc<VoxelRegionResult>]) -> Option<MarchingTileData> {
 		let area = key.region;
 		let padded_area = padded_area(area);
 		let voxel_lod = key.lod;

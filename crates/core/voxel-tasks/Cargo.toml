@@ -3,6 +3,10 @@ name = "voxel-tasks"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+tracy = ["tracy-client/enable"]
+
 [dependencies]
 bevy = { version = "0.20.0", default-features = false }
 crossbeam-channel = { workspace = true }

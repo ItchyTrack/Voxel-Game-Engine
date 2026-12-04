@@ -10,7 +10,6 @@ use super::{
 	VoxelLoadCancel,
 	VoxelLoadManifest,
 	VoxelLoadPayload,
-	VoxelLoadReceived,
 	VoxelLoadRequest,
 	VoxelLoadRetry,
 };
@@ -23,10 +22,9 @@ pub(super) fn flush_messages(
 		&mut EventSender<VoxelLoadRequest>,
 		&mut EventSender<VoxelLoadCancel>,
 		&mut EventSender<VoxelLoadRetry>,
-		&mut EventSender<VoxelLoadReceived>,
 	), With<Client>>,
 ) {
-	let Ok((mut request_sender, mut cancel_sender, mut retry_sender, mut received_sender)) = senders.single_mut() else { return };
+	let Ok((mut request_sender, mut cancel_sender, mut retry_sender)) = senders.single_mut() else { return };
 	let mut loads = source.state.loads.lock().unwrap();
 	loads.drain_cancelled();
 	loads.queue_due_retries(time.elapsed());
@@ -39,18 +37,14 @@ pub(super) fn flush_messages(
 	while let Some(retry) = loads.pop_retry() {
 		retry_sender.trigger::<crate::chunks::ClientToServerChannel>(retry);
 	}
-	while let Some(received) = loads.pop_received() {
-		received_sender.trigger::<crate::chunks::ClientToServerChannel>(received);
-	}
 }
 
 pub(super) fn receive_payload(
 	trigger: On<RemoteEvent<VoxelLoadPayload>>,
 	source: Res<ClientChunkSource>,
 ) {
-	let Some(handle) = source.state.handle.get() else { return };
 	let event = trigger.event();
-	source.state.loads.lock().unwrap().receive_payload(handle, &event.from, &event.trigger);
+	source.state.loads.lock().unwrap().receive_payload(&event.from, &event.trigger);
 }
 
 pub(super) fn receive_manifest(
@@ -58,7 +52,6 @@ pub(super) fn receive_manifest(
 	time: Res<Time<Real>>,
 	source: Res<ClientChunkSource>,
 ) {
-	let Some(handle) = source.state.handle.get() else { return };
 	let event = trigger.event();
-	source.state.loads.lock().unwrap().receive_manifest(handle, &event.from, &event.trigger, time.elapsed());
+	source.state.loads.lock().unwrap().receive_manifest(&event.from, &event.trigger, time.elapsed());
 }

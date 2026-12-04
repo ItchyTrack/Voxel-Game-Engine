@@ -1,17 +1,17 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bevy::ecs::component::Component;
 use bevy::ecs::system::{Query, Res};
 use bevy::prelude::Entity;
 use bevy::render::renderer::RenderDevice;
+use rustc_hash::FxHashMap;
 
 use crate::gpu_bvh::GpuBvh;
 use crate::incoming_ray_directions::IncomingRayDirections;
 
 #[derive(Component, Default)]
 pub struct DirectionFeedback {
-	directions: HashMap<Entity, IncomingRayDirections>,
+	directions: FxHashMap<Entity, IncomingRayDirections>,
 	rendered: Option<GpuBvh>,
 }
 

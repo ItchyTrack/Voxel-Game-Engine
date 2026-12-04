@@ -10,6 +10,7 @@ tracy = ["tracy-client/enable"]
 [dependencies]
 bevy = { workspace = true }
 bevy_ecs = { workspace = true }
+rustc-hash = { workspace = true }
 tracy-client = { workspace = true }
 bevy-trait-query = { workspace = true }
 bile-math = { workspace = true }

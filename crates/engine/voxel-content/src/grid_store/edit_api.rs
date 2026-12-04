@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
+use bile_data::streaming::api::Requester;
 use tile_data::{chunk_region, chunks_in};
 use voxel_data::grid::{Grid, GridId};
 use voxel_mass::{
@@ -8,16 +9,21 @@ use voxel_mass::{
 	edit_reservation_error,
 };
 use voxel_sources::{
-	SourceManager,
-	edit::{GridEdit, GridEditId, GridEditIdManager, GridEditMessage, GridGeneration},
+	VoxelData, VoxelSourceChanged, VoxelSourceNode,
+	edit::{GridEdit, GridEditId, GridEditIdManager, GridGeneration, VoxelEdit},
 };
 
-use super::{VoxelStoreSource, grid_store::ChunkOwnership};
+use super::{StoreAcquisitionNode, VoxelStoreSource, grid_store::ChunkOwnership};
 
 #[derive(SystemParam)]
 pub struct GridStoreEditApi<'w, 's> {
-	sources: ResMut<'w, SourceManager>,
-	messages: MessageWriter<'w, GridEditMessage>,
+	// The requester reaches every voxel source, the store too
+	store: ParamSet<'w, 's, (
+		Single<'w, 's, &'static mut VoxelSourceNode<VoxelStoreSource>>,
+		Requester<'w, 's, VoxelData>,
+	)>,
+	acquisitions: Single<'w, 's, (Entity, &'static mut StoreAcquisitionNode)>,
+	changed: MessageWriter<'w, VoxelSourceChanged>,
 	edit_mass_readers: Res<'w, GridEditMassReaders>,
 	voxel_mass_readers: Res<'w, VoxelMassReaders>,
 	grids: Query<'w, 's, (&'static Grid, &'static mut GridEditIdManager, Option<&'static GridMassProperties>)>,
@@ -35,16 +41,18 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 	) -> Result<(GridEditId, GridGeneration), Box<dyn GridEdit>> {
 		let (voxel_type, current_mass) = {
 			let Ok((grid_data, _, mass)) = self.grids.get_mut(grid) else { return Err(edit) };
-			(grid_data.voxel_type_info(), mass.cloned().unwrap_or_default())
+			(grid_data.voxel_type_info(), mass.copied().unwrap_or_default())
 		};
 		let affected_region = edit.affected_region();
 		let mass_bearing = self.voxel_mass_readers.contains(voxel_type.id);
 
-		let source = self.sources.get_source::<VoxelStoreSource>()
-			.expect("voxel store source was not registered");
-		let chunk_ownership: Vec<_> = chunks_in(affected_region)
-			.map(|chunk| (chunk, source.chunk_ownership(grid, chunk)))
-			.collect();
+		let (store_id, chunk_ownership): (_, Vec<_>) = {
+			let store = self.store.p0();
+			let chunk_ownership = chunks_in(affected_region)
+				.map(|chunk| (chunk, store.source().chunk_ownership(grid, chunk)))
+				.collect();
+			(store.id(), chunk_ownership)
+		};
 
 		if mass_bearing {
 			let first_chunk = chunk_ownership.first().expect("an edit must affect at least one chunk").0;
@@ -65,7 +73,7 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 				.expect("mass-bearing grid edit has no registered mass reader");
 			edit_reservation_error(
 				*current_mass.nominal(),
-				current_mass.aggregate_error(),
+				current_mass.error(),
 				new_mass,
 				clipped,
 			)
@@ -78,30 +86,33 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 			(previous_generation, edit_id, generation)
 		};
 		let edit = Arc::<dyn GridEdit>::from(edit);
-		let source_id = source.source_id();
 
-		let mut acquiring = Vec::new();
-		for (chunk, ownership) in &chunk_ownership {
-			if *ownership != ChunkOwnership::Unowned { continue; }
-			let region = chunk_region(*chunk);
-			let request_id = self.sources.request_voxels(grid, region, 0, Some(voxel_type.id), previous_generation);
-			self.sources.transfer_ownership(source_id, grid, region);
-			acquiring.push((*chunk, request_id));
+		// The voxels of the chunks the store does not own yet are requested before they are transferred to it, so they
+		// come from their previous owners
+		let acquiring: Vec<_> = chunk_ownership.iter()
+			.filter(|(_, ownership)| *ownership == ChunkOwnership::Unowned)
+			.map(|&(chunk, _)| chunk)
+			.collect();
+		{
+			let (entity, acquisitions) = &mut *self.acquisitions;
+			let mut requester = self.store.p1();
+			for &chunk in &acquiring {
+				acquisitions.request(&mut requester, *entity, grid, chunk, voxel_type);
+			}
 		}
 
-		let store = self.sources.get_source_mut::<VoxelStoreSource>()
-			.expect("voxel store source was not registered");
+		let mut store = self.store.p0();
+		let store = store.source_mut();
 		store.set_mass_readers(self.voxel_mass_readers.clone());
-		for (chunk, request_id) in acquiring {
-			store.begin_acquisition(grid, chunk, request_id, voxel_type, previous_generation);
+		for &chunk in &acquiring {
+			store.begin_acquisition(grid, chunk, voxel_type, previous_generation);
+			self.changed.write(VoxelSourceChanged { source: None, grid, region: chunk_region(chunk) });
 		}
 		for ((chunk, _), reserved_error) in chunk_ownership.into_iter().zip(reservations) {
 			store.apply_edit_or_queue(grid, chunk, voxel_type, generation, edit.clone(), reserved_error);
 		}
-
-		self.messages.write(GridEditMessage::from_shared(grid, generation, edit_id, edit));
+		store.edited(grid, VoxelEdit::new(edit_id, edit));
+		self.changed.write(VoxelSourceChanged { source: Some(store_id), grid, region: tile_data::chunk_aligned(affected_region) });
 		Ok((edit_id, generation))
 	}
 }
-
-

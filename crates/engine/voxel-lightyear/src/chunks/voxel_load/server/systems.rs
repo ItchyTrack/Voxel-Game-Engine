@@ -1,35 +1,32 @@
 use bevy::prelude::*;
+use bile_data::streaming::api::Requester;
 use lightyear::prelude::{EventSender, NetworkingMetadata, RemoteEvent};
-use voxel_sources::VoxelRequester;
+use voxel_sources::VoxelData;
 
-use super::registry::{OutgoingVoxelMessage, PendingVoxelLoads, ServerVoxelLoadNode};
+use super::registry::{IncomingVoxelMessage, OutgoingVoxelMessage, PendingVoxelLoads, ServerVoxelLoadNode};
 use super::super::{
 	VoxelLoadCancel,
 	VoxelLoadManifest,
 	VoxelLoadPayload,
-	VoxelLoadReceived,
 	VoxelLoadRequest,
 	VoxelLoadRetry,
 };
+use crate::chunks::edit_stream::RemoteGridEdit;
 
 pub(crate) fn receive_voxel_load_request(
 	trigger: On<RemoteEvent<VoxelLoadRequest>>,
-	node: Single<Entity, With<ServerVoxelLoadNode>>,
-	mut requester: VoxelRequester,
 	mut pending: ResMut<PendingVoxelLoads>,
 ) {
 	let event = trigger.event();
-	pending.request(event.from, event.trigger, *node, &mut requester);
+	pending.incoming.push(IncomingVoxelMessage::Request(event.from, event.trigger));
 }
 
 pub(crate) fn receive_voxel_load_cancel(
 	trigger: On<RemoteEvent<VoxelLoadCancel>>,
-	node: Single<Entity, With<ServerVoxelLoadNode>>,
-	mut requester: VoxelRequester,
 	mut pending: ResMut<PendingVoxelLoads>,
 ) {
 	let event = trigger.event();
-	pending.cancel(event.from, event.trigger.id, *node, &mut requester);
+	pending.incoming.push(IncomingVoxelMessage::Cancel(event.from, event.trigger.id));
 }
 
 pub(crate) fn receive_voxel_load_retry(
@@ -40,33 +37,18 @@ pub(crate) fn receive_voxel_load_retry(
 	pending.retry(event.from, event.trigger.clone());
 }
 
-pub(crate) fn receive_voxel_load_received(
-	trigger: On<RemoteEvent<VoxelLoadReceived>>,
-	node: Single<Entity, With<ServerVoxelLoadNode>>,
-	mut requester: VoxelRequester,
-	mut pending: ResMut<PendingVoxelLoads>,
-) {
-	let event = trigger.event();
-	pending.received(event.from, event.trigger.id, *node, &mut requester);
-}
-
-pub(crate) fn flush_voxel_data(
+pub(crate) fn update_voxel_loads(
 	node: Single<(Entity, &mut ServerVoxelLoadNode)>,
-	mut requester: VoxelRequester,
+	mut requester: Requester<VoxelData>,
 	mut pending: ResMut<PendingVoxelLoads>,
 ) {
 	let (entity, mut node) = node.into_inner();
-	for key in node.take_dirtied() {
-		pending.dirty_voxels(key, entity, &mut requester);
-	}
-	for (key, data) in node.take_received() {
-		pending.receive_voxels(key, &data, entity, &mut requester);
-	}
+	pending.update((entity, &mut node), &mut requester);
 }
 
 pub(crate) fn send_pending_voxel_load_responses(
 	peer_metadata: Option<Res<NetworkingMetadata>>,
-	mut senders: Query<(&mut EventSender<VoxelLoadManifest>, &mut EventSender<VoxelLoadPayload>)>,
+	mut senders: Query<(&mut EventSender<VoxelLoadManifest>, &mut EventSender<VoxelLoadPayload>, &mut EventSender<RemoteGridEdit>)>,
 	mut pending: ResMut<PendingVoxelLoads>,
 ) {
 	let Some(peer_metadata) = peer_metadata else { return };
@@ -76,7 +58,7 @@ pub(crate) fn send_pending_voxel_load_responses(
 			pending.push_outgoing(message);
 			continue;
 		};
-		let Ok((mut manifest_sender, mut payload_sender)) = senders.get_mut(entity) else {
+		let Ok((mut manifest_sender, mut payload_sender, mut edit_sender)) = senders.get_mut(entity) else {
 			pending.push_outgoing(message);
 			continue;
 		};
@@ -87,16 +69,20 @@ pub(crate) fn send_pending_voxel_load_responses(
 			OutgoingVoxelMessage::Payload { payload, .. } => {
 				payload_sender.trigger::<crate::chunks::ServerToClientVoxelDataChannel>(payload);
 			}
+			OutgoingVoxelMessage::Edit { edit, .. } => {
+				edit_sender.trigger::<crate::chunks::ServerToClientChannel>(edit);
+			}
 		}
 	}
 }
 
 pub(crate) fn cleanup_disconnected_requests(
 	peer_metadata: Option<Res<NetworkingMetadata>>,
-	node: Single<Entity, With<ServerVoxelLoadNode>>,
-	mut requester: VoxelRequester,
+	node: Single<(Entity, &mut ServerVoxelLoadNode)>,
+	mut requester: Requester<VoxelData>,
 	mut pending: ResMut<PendingVoxelLoads>,
 ) {
 	let Some(peer_metadata) = peer_metadata else { return };
-	pending.remove_disconnected(|peer| peer_metadata.peer_map.contains_key(&peer), *node, &mut requester);
+	let (entity, mut node) = node.into_inner();
+	pending.remove_disconnected(|peer| peer_metadata.peer_map.contains_key(&peer), (entity, &mut node), &mut requester);
 }

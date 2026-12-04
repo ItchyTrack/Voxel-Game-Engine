@@ -1,9 +1,8 @@
-use std::collections::HashMap;
-
 use bevy::math::IVec3;
 use bevy::prelude::Component;
 use bile_math::NonZeroRegion;
 use lightyear::prelude::PeerId;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tile_data::{chunk_origin, chunk_region};
 use voxel_trees::{grid_tree::U16Cell, signed_grid_tree::SignedGridTree};
@@ -13,7 +12,7 @@ pub struct ReplicateVoxels;
 
 #[derive(Component, Default)]
 pub struct ReplicateVoxelsRestriction {
-	readable_by_client: HashMap<PeerId, SignedGridTree<U16Cell>>,
+	readable_by_client: FxHashMap<PeerId, SignedGridTree<U16Cell>>,
 }
 
 impl ReplicateVoxelsRestriction {

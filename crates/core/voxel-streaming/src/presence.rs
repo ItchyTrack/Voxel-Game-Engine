@@ -1,30 +1,32 @@
-use std::collections::{HashMap, HashSet};
-
 use bevy::prelude::*;
-use bile_data::DataConsumingNode;
+use rustc_hash::FxHashMap;
+use bile_data::{DirtyState, streaming::api::{Requester, SimpleRequesterAPI, StreamId}};
 use bile_math::NonZeroRegion;
 use bile_region_loader::RegionUpdated;
 use bile_scene::NodeBounds;
-use tile_data::{chunk_aligned, chunk_origin};
-use voxel_data::grid::GridId;
-use voxel_sources::{PresenceRegions, PresenceRequester, VoxelPresence, edit::GridEditMessage};
+use tile_data::chunk_origin;
+use voxel_data::grid::{Grid, GridId};
+use voxel_sources::{Gathered, StreamGatherer, VoxelPresence};
 
-#[derive(Component, Debug, Default)]
-pub struct RequestChunkPresence;
-
-/// Requests [`VoxelPresence`] for grids with [`RequestChunkPresence`] and grows their [`NodeBounds`].
+/// Requests [`VoxelPresence`] for every grid and grows its [`NodeBounds`] to it. The request is kept, so edits that
+/// grow the presence grow the bounds too.
 #[derive(Component, Default)]
 pub struct ChunkPresenceNode {
-	requested: HashSet<GridId>,
-	received: Vec<(GridId, PresenceRegions)>,
+	gatherer: StreamGatherer<VoxelPresence>,
 }
 
-impl DataConsumingNode<VoxelPresence> for ChunkPresenceNode {
-	fn pass_data(&mut self, grid: &GridId, _tick: u64, regions: PresenceRegions) {
-		self.received.push((*grid, regions));
+impl SimpleRequesterAPI<VoxelPresence> for ChunkPresenceNode {
+	fn push(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, region: NonZeroRegion) {
+		self.gatherer.push_data(stream_id, grid, dirty_state, region);
 	}
 
-	fn dirty_data(&mut self, _grid: &GridId, _last_clean_tick: u64) {}
+	fn finish(&mut self, stream_id: StreamId, grid: &GridId) {
+		self.gatherer.finish_data(stream_id, grid);
+	}
+
+	fn dirty_data(&mut self, grid: &GridId, _last_clean_tick: u64, region: Option<&NonZeroRegion>) {
+		self.gatherer.dirty_data(grid, region);
+	}
 }
 
 pub fn bounds_of_chunks(chunks: impl IntoIterator<Item = IVec3>) -> Option<NodeBounds> {
@@ -38,7 +40,7 @@ fn union(a: NonZeroRegion, b: NonZeroRegion) -> NonZeroRegion {
 	NonZeroRegion::from_min_end(a.min().min(b.min()), a.end().max(b.end())).unwrap()
 }
 
-fn grow_bounds(commands: &mut Commands, bounds: &mut Query<&mut NodeBounds>, added: HashMap<GridId, NonZeroRegion>) {
+fn grow_bounds(commands: &mut Commands, bounds: &mut Query<&mut NodeBounds>, added: FxHashMap<GridId, NonZeroRegion>) {
 	for (grid, region) in added {
 		match bounds.get_mut(grid) {
 			Ok(mut bounds) => {
@@ -55,35 +57,34 @@ fn grow_bounds(commands: &mut Commands, bounds: &mut Query<&mut NodeBounds>, add
 pub(crate) fn update_presence(
 	mut commands: Commands,
 	node: Single<(Entity, &mut ChunkPresenceNode)>,
-	grids: Query<GridId, With<RequestChunkPresence>>,
-	mut requester: PresenceRequester,
-	mut edits: MessageReader<GridEditMessage>,
+	added_grids: Query<GridId, Added<Grid>>,
+	mut removed_grids: RemovedComponents<Grid>,
+	mut requester: Requester<VoxelPresence>,
 	mut bounds: Query<&mut NodeBounds>,
 ) {
 	let (entity, node) = node.into_inner();
 	let node = node.into_inner();
-	for grid in &grids {
-		if !node.requested.insert(grid) { continue; }
-		if let Some(regions) = requester.request(grid, entity) {
-			node.received.push((grid, regions));
-		}
+	for grid in removed_grids.read() {
+		node.gatherer.cancel(&mut requester, entity, &grid);
+	}
+	for grid in &added_grids {
+		node.gatherer.request(&mut requester, entity, grid);
 	}
 
-	let mut added: HashMap<GridId, NonZeroRegion> = HashMap::new();
+	let mut added: FxHashMap<GridId, NonZeroRegion> = FxHashMap::default();
 	let mut add = |grid: GridId, region: NonZeroRegion| {
 		added.entry(grid).and_modify(|bounds| *bounds = union(*bounds, region)).or_insert(region);
 	};
-	for (grid, regions) in std::mem::take(&mut node.received) {
-		for &region in regions.iter() {
-			add(grid, region);
+	for gathered in node.gatherer.update(&mut requester, entity) {
+		match gathered {
+			Gathered::Complete(grid, regions) => {
+				for region in regions {
+					add(grid, region);
+				}
+			}
+			Gathered::Dirty(grid, Some(region)) => add(grid, region),
+			Gathered::Dirty(grid, None) => node.gatherer.restart(&mut requester, entity, &grid),
 		}
-		if node.requested.remove(&grid) {
-			requester.cancel(grid, entity);
-			commands.entity(grid).try_remove::<RequestChunkPresence>();
-		}
-	}
-	for edit in edits.read() {
-		add(edit.grid_id(), chunk_aligned(edit.edit().affected_region()));
 	}
 	grow_bounds(&mut commands, &mut bounds, added);
 }

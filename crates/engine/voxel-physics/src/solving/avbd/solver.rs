@@ -1,10 +1,10 @@
 use core::f32;
-use std::collections::HashMap;
 
 use bevy::ecs::change_detection::Mut;
 use bevy::math::{IVec3, Mat3, Quat, Vec3};
 use bevy::prelude::{Entity, Query};
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
+use rustc_hash::FxHashMap;
 use tracy_client::span;
 
 use bevy::transform::components::Transform;
@@ -21,7 +21,7 @@ use super::physics_constraint::PhysicsConstraint;
 type CollisionKlMapKey = (PhysicsBodyId, GridId, IVec3, collision::CubeFeature, PhysicsBodyId, GridId, IVec3, collision::CubeFeature);
 
 pub struct Solver {
-	collisions_kl_map: HashMap<CollisionKlMapKey, (Vec3, Vec3)>,
+	collisions_kl_map: FxHashMap<CollisionKlMapKey, (Vec3, Vec3)>,
 }
 
 // fn mat6_outer(a: Vec6, b: Vec6) -> Mat6 {
@@ -31,7 +31,7 @@ pub struct Solver {
 impl Solver {
 	pub fn new() -> Self {
 		Self {
-			collisions_kl_map: HashMap::new(),
+			collisions_kl_map: FxHashMap::default(),
 		}
 	}
 
@@ -49,7 +49,7 @@ impl Solver {
 		dt: f32,
 	) {
 		let _zone = span!("Solve Collisions");
-		let mut constraint_map: HashMap<Entity, ((PhysicsBodyId, PhysicsBodyId), Mut<'_, AvbdBallJointConstraint>)> = HashMap::new();
+		let mut constraint_map: FxHashMap<Entity, ((PhysicsBodyId, PhysicsBodyId), Mut<'_, AvbdBallJointConstraint>)> = FxHashMap::default();
 		for (entity, joint, avbd_constraint) in constraints.iter_mut() {
 			if let Some(physics_body_1) = physics_bodies.get(&joint.body_1) {
 				if let Some(physics_body_2) = physics_bodies.get(&joint.body_2) {
@@ -102,12 +102,12 @@ impl Solver {
 		let mut x_guess = y_all.clone();
 
 		let _color_zone = span!("Graph Coloring");
-		let mut body_collisions: HashMap<PhysicsBodyId, Vec<(usize, bool)>> = HashMap::new();
+		let mut body_collisions: FxHashMap<PhysicsBodyId, Vec<(usize, bool)>> = FxHashMap::default();
 		for (index, collision_constraint) in collision_constraints.iter().enumerate() {
 			body_collisions.entry(collision_constraint.collision.part1.body_id).or_default().push((index, true));
 			body_collisions.entry(collision_constraint.collision.part2.body_id).or_default().push((index, false));
 		}
-		let mut body_joints: HashMap<PhysicsBodyId, Vec<(Entity, bool)>> = HashMap::new();
+		let mut body_joints: FxHashMap<PhysicsBodyId, Vec<(Entity, bool)>> = FxHashMap::default();
 		for (joint_entity, ((body_1, body_2), _avbd_constraint)) in constraint_map.iter() {
 			body_joints.entry(*body_1).or_default().push((*joint_entity, true));
 			body_joints.entry(*body_2).or_default().push((*joint_entity, false));
@@ -116,7 +116,7 @@ impl Solver {
 		// Color the dynamic bodies (VBD colors vertices, not constraints) so that two
 		// bodies sharing a constraint never share a color. Bodies of one color touch
 		// disjoint constraints, so their per-body solves can run in parallel.
-		let mut adjacency: HashMap<PhysicsBodyId, Vec<PhysicsBodyId>> = HashMap::new();
+		let mut adjacency: FxHashMap<PhysicsBodyId, Vec<PhysicsBodyId>> = FxHashMap::default();
 		let mut edges: Vec<(PhysicsBodyId, PhysicsBodyId)> = Vec::with_capacity(collision_constraints.len() + constraint_map.len());
 		for collision_constraint in &collision_constraints {
 			edges.push((collision_constraint.collision.part1.body_id, collision_constraint.collision.part2.body_id));
@@ -139,7 +139,7 @@ impl Solver {
 			.collect();
 		dynamic_ids.sort_unstable_by_key(|id| id.to_bits());
 
-		let mut color_of: HashMap<PhysicsBodyId, usize> = HashMap::new();
+		let mut color_of: FxHashMap<PhysicsBodyId, usize> = FxHashMap::default();
 		let mut colors: Vec<Vec<PhysicsBodyId>> = Vec::new();
 		let mut neighbor_colors: Vec<usize> = Vec::new();
 		for id in dynamic_ids {

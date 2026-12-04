@@ -178,7 +178,7 @@ impl MassError {
 pub struct BodyMassError(pub MassError);
 
 fn array_add(a: [u64; 3], b: [u64; 3]) -> [u64; 3] {
-	std::array::from_fn(|axis| a[axis] - b[axis])
+	std::array::from_fn(|axis| a[axis] + b[axis])
 }
 
 fn array_sub(a: [u64; 3], b: [u64; 3]) -> [u64; 3] {

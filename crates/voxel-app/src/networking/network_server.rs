@@ -14,8 +14,8 @@ impl Plugin for NetworkServerPlugin {
 		})
 			.add_plugins(NetworkProtocolPlugin)
 			.add_observer(configure_connected_client)
-			.add_systems(Startup, start_server)
-			.add_systems(Update, (replicate_new_bodies, replicate_new_grids, sync_network_transforms));
+			.add_systems(Startup, start_server);
+			// .add_systems(Update, (replicate_new_bodies, replicate_new_grids, sync_network_transforms));
 	}
 }
 

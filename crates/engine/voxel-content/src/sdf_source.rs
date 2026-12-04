@@ -1,14 +1,14 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use bevy::math::{IVec2, IVec3, Vec3};
+use bevy::{math::{IVec2, IVec3, Vec3}, prelude::Component};
 
-use voxel_data::{grid::GridId, voxels::{VoxelRef, VoxelTypeId, Voxels}};
+use rustc_hash::FxHashMap;
+use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
 use voxel_trees::sdf::Sdf;
-use voxel_sources::{ForgottenChunks, ChunkSource, RequestId, SourceCoverage, SourceHandle, edit::GridGeneration};
+use voxel_sources::{GridBoundSource, PresenceSink, SourceRequest, VoxelSink, VoxelSource};
 use bile_math::NonZeroRegion;
-use tile_data::{CHUNK_SIZE, chunk_aligned, chunk_origin, chunk_region, chunks_in};
-use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
+use tile_data::{CHUNK_SIZE, chunk_aligned, chunk_origin, chunk_region};
+use voxel_tasks::AsyncPriorityTaskPool;
 
 /// Procedural SDF contract used by [`SdfSource`].
 ///
@@ -38,43 +38,39 @@ impl Default for SdfSourceOptions {
 	}
 }
 
+/// Generates the voxels of the grids with an [`SdfGrid`].
+#[derive(Default)]
 pub struct SdfSource {
-	handle: Option<SourceHandle>,
-	bindings: HashMap<GridId, GridBinding>,
-	forgotten: ForgottenChunks,
+	bindings: FxHashMap<GridId, SdfGrid>,
 }
 
-#[derive(Clone)]
-struct GridBinding {
+/// The SDF a grid's voxels are generated from.
+#[derive(Component, Clone)]
+pub struct SdfGrid {
 	sdf: Arc<dyn VoxelSdf>,
 	options: SdfSourceOptions,
 }
 
+impl SdfGrid {
+	pub fn new<S: VoxelSdf>(sdf: S) -> Self {
+		Self::with_options(sdf, SdfSourceOptions::default())
+	}
+
+	pub fn with_options<S: VoxelSdf>(sdf: S, options: SdfSourceOptions) -> Self {
+		Self { sdf: Arc::new(sdf), options }
+	}
+}
+
 impl SdfSource {
 	pub fn new() -> Self {
-		Self {
-			handle: None,
-			bindings: HashMap::new(),
-			forgotten: ForgottenChunks::default(),
-		}
+		Self::default()
 	}
 
-	pub fn set_grid_sdf<S: VoxelSdf>(&mut self, grid: GridId, sdf: S) {
-		self.set_grid_sdf_with_options(grid, sdf, SdfSourceOptions::default());
-	}
-
-	pub fn set_grid_sdf_with_options<S: VoxelSdf>(&mut self, grid: GridId, sdf: S, options: SdfSourceOptions) {
-		self.bindings.insert(grid, GridBinding {
-			sdf: Arc::new(sdf),
-			options,
-		});
-	}
-
-	fn binding(&self, grid: GridId) -> Option<GridBinding> {
+	fn binding(&self, grid: GridId) -> Option<SdfGrid> {
 		self.bindings.get(&grid).cloned()
 	}
 
-	fn might_intersect_region(binding: &GridBinding, region: NonZeroRegion) -> bool {
+	fn might_intersect_region(binding: &SdfGrid, region: NonZeroRegion) -> bool {
 		let Some((bounds_min, bounds_max)) = binding.sdf.bounds() else { return true };
 		if !bounds_min.cmplt(bounds_max).all() {
 			return false;
@@ -82,48 +78,34 @@ impl SdfSource {
 		let (region_min, region_max) = (region.min().as_vec3(), region.end().as_vec3());
 		region_min.cmplt(bounds_max).all() && region_max.cmpgt(bounds_min).all()
 	}
+}
 
-	fn chunk_owned(&self, grid: GridId, binding: &GridBinding, chunk: IVec3) -> bool {
-		!self.forgotten.contains(grid, chunk) && Self::might_intersect_region(binding, chunk_region(chunk))
+impl GridBoundSource for SdfSource {
+	type Binding = SdfGrid;
+
+	fn bind(&mut self, grid: GridId, binding: SdfGrid) {
+		self.bindings.insert(grid, binding);
+	}
+
+	fn unbind(&mut self, grid: GridId) {
+		self.bindings.remove(&grid);
 	}
 }
 
-impl Default for SdfSource {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl ChunkSource for SdfSource {
-	fn init(&mut self, handle: SourceHandle) {
-		self.handle = Some(handle);
+impl VoxelSource for SdfSource {
+	fn serves(&self, grid: GridId) -> bool {
+		self.bindings.contains_key(&grid)
 	}
 
-	fn request_voxels(
-		&mut self,
-		request_id: RequestId,
-		cancellation: &CancellationToken,
-		grid: GridId,
-		region: NonZeroRegion,
-		lod: u8,
-		voxel_type: Option<VoxelTypeId>,
-		generation: GridGeneration,
-	) -> SourceCoverage {
-		if cancellation.is_cancelled() {
-			return SourceCoverage::None;
-		}
-		let Some(binding) = self.binding(grid) else { return SourceCoverage::None };
-		let owned_chunks: Vec<_> = chunks_in(region).filter(|&chunk| self.chunk_owned(grid, &binding, chunk)).collect();
-		let coverage = if owned_chunks.is_empty() {
-			return SourceCoverage::None;
-		} else if owned_chunks.len() == chunks_in(region).count() {
-			SourceCoverage::All
-		} else {
-			SourceCoverage::Some
-		};
+	fn request_voxels(&mut self, request: SourceRequest, sink: VoxelSink) {
+		let SourceRequest { request, owned_chunks, cancellation } = request;
+		let Some(binding) = self.binding(request.grid) else { return };
+		let owned_chunks: Vec<_> = owned_chunks.into_iter()
+			.filter(|&chunk| Self::might_intersect_region(&binding, chunk_region(chunk)))
+			.collect();
+		if owned_chunks.is_empty() { return; }
+		let (region, lod, voxel_type) = (request.area, request.lod, request.voxel_type);
 
-		let handle = self.handle.as_ref().expect("SDF source was not initialized").clone();
-		let cancellation = cancellation.clone();
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
 			let _span = bevy::log::info_span!("SdfSource build").entered();
 			let step = step_for_lod(lod);
@@ -165,34 +147,19 @@ impl ChunkSource for SdfSource {
 				}
 			}
 			if !cancellation.is_cancelled() && let Some(voxels) = merged {
-				handle.voxels(request_id, grid, region, lod, generation, voxels);
+				sink.voxels(region, lod, voxels);
 			}
-			handle.voxels_loaded(request_id, generation);
 		});
-
-		coverage
 	}
 
-	fn request_presence(&mut self, request_id: RequestId, _cancellation: CancellationToken, grid: GridId) {
-		let handle = self.handle.as_ref().expect("SDF source was not initialized");
+	fn request_presence(&mut self, grid: GridId, sink: PresenceSink) {
 		if let Some(binding) = self.binding(grid)
 			&& let Some((bounds_min, bounds_max)) = binding.sdf.bounds()
 			&& bounds_min.cmplt(bounds_max).all() {
 			if let Some(region) = NonZeroRegion::from_min_end(bounds_min.floor().as_ivec3(), bounds_max.ceil().as_ivec3()) {
-				handle.presence(request_id, grid, chunk_aligned(region));
+				sink.region(chunk_aligned(region));
 			}
 		}
-		handle.presence_loaded(request_id);
-	}
-
-	fn acquire_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		if self.binding(grid).is_none() { return; }
-		self.forgotten.remember_area(grid, region);
-	}
-
-	fn relinquish_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		if self.binding(grid).is_none() { return; }
-		self.forgotten.forget_area(grid, region);
 	}
 }
 

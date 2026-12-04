@@ -7,16 +7,16 @@ use bevy::prelude::*;
 use basic_voxel::{BasicVoxel, LodVoxel, downsample_region};
 use voxel_data::{
 	grid::{Grid, GridId},
-	voxels::{VoxelType, VoxelTypeId, Voxels},
+	voxels::{VoxelType, Voxels},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use voxel_physics::{IsStatic, RigidBody, components::VoxelCollider};
 use voxel_lightyear::ReplicateVoxels;
-use voxel_sources::{ForgottenChunks, ChunkSource, RequestId, SourceCoverage, SourceHandle, VoxelSourcesAppExt, edit::{GridEditIdManager, GridGeneration}};
-use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
-use tile_data::{chunk_aligned, chunk_of, chunk_origin, chunks_in};
-use voxel_mass::{MassError, MassProperties, SourceMass, SourceMassUpdate, SourceMassAppExt, VoxelMass, VoxelMassReaders, mass_properties_of_voxels};
+use voxel_sources::{PresenceSink, SourceRequest, VoxelSink, VoxelSource, VoxelSourcesAppExt, edit::GridEditIdManager};
+use voxel_tasks::AsyncPriorityTaskPool;
+use tile_data::{chunk_aligned, chunk_of, chunk_origin};
+use voxel_mass::{MassError, MassPart, MassProperties, VoxelMass, VoxelMassReaders, VoxelMassSource, VoxelMassSourceAppExt, mass_properties_of_voxels};
 
 const WOOD_COLORS: [[u8; 4]; 3] = [[103, 67, 38, 255], [119, 78, 43, 255], [132, 88, 48, 255]];
 const LEAF_COLORS: [[u8; 4]; 4] = [[42, 112, 48, 255], [52, 132, 55, 255], [65, 148, 61, 255], [79, 158, 68, 255]];
@@ -79,17 +79,15 @@ impl Plugin for TreeSourcePlugin {
 			mass_properties_of_voxels(mass_readers, voxels, chunk_origin(**chunk)).unwrap_or(MassProperties::ZERO)
 		}).collect();
 		let mass = MassProperties::sum(chunk_masses);
-		app.register_voxel_source(TreeSource {
+		app.add_voxel_source(TreeSource {
 			grid: grid.clone(),
 			bounds,
 			chunks,
-			handle: OnceLock::new(),
-			forgotten: ForgottenChunks::default(),
-			pending_mass: Some(mass),
+			mass,
 		})
+			.add_voxel_mass_source::<TreeSource>()
 			.insert_resource(TreeGrid { grid, bounds, position: self.position })
-			.add_systems(Startup, spawn_tree)
-			.register_source_mass::<TreeSource>();
+			.add_systems(Startup, spawn_tree);
 	}
 }
 
@@ -104,40 +102,21 @@ struct TreeSource {
 	grid: Arc<OnceLock<GridId>>,
 	bounds: NonZeroRegion,
 	chunks: Arc<HashMap<IVec3, Voxels>>,
-	handle: OnceLock<SourceHandle>,
-	forgotten: ForgottenChunks,
-	pending_mass: Option<MassProperties>,
+	mass: MassProperties,
 }
 
 impl TreeSource {
 	fn is_mine(&self, grid: GridId) -> bool { self.grid.get() == Some(&grid) }
 }
 
-impl ChunkSource for TreeSource {
-	fn init(&mut self, handle: SourceHandle) {
-		let _ = self.handle.set(handle);
-	}
+impl VoxelSource for TreeSource {
+	fn serves(&self, grid: GridId) -> bool { self.is_mine(grid) }
 
-	fn request_voxels(
-		&mut self,
-		request_id: RequestId,
-		cancellation: &CancellationToken,
-		grid: GridId,
-		region: NonZeroRegion,
-		lod: u8,
-		voxel_type: Option<VoxelTypeId>,
-		generation: GridGeneration,
-	) -> SourceCoverage {
-		if cancellation.is_cancelled() || !self.is_mine(grid) { return SourceCoverage::None; }
-
-		let owned_chunks: Vec<_> = chunks_in(region).filter(|&chunk| self.bounds.contains(chunk_origin(chunk)) && !self.forgotten.contains(grid, chunk)).collect();
-		let coverage = if owned_chunks.is_empty() {
-			return SourceCoverage::None;
-		} else if owned_chunks.len() == chunks_in(region).count() {
-			SourceCoverage::All
-		} else {
-			SourceCoverage::Some
-		};
+	fn request_voxels(&mut self, request: SourceRequest, sink: VoxelSink) {
+		let SourceRequest { request, owned_chunks, cancellation } = request;
+		let owned_chunks: Vec<_> = owned_chunks.into_iter().filter(|&chunk| self.bounds.contains(chunk_origin(chunk))).collect();
+		if owned_chunks.is_empty() { return; }
+		let (region, lod, voxel_type) = (request.area, request.lod, request.voxel_type);
 
 		let use_raw = match voxel_type {
 			Some(id) if id == BasicVoxel::TYPE_INFO.id && lod == 0 => true,
@@ -146,8 +125,6 @@ impl ChunkSource for TreeSource {
 		};
 
 		let chunks = self.chunks.clone();
-		let handle = self.handle.get().expect("tree source was not initialized").clone();
-		let cancellation = cancellation.clone();
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
 			let _span = bevy::log::info_span!("TreeSource build").entered();
 			let voxels = if use_raw {
@@ -171,29 +148,15 @@ impl ChunkSource for TreeSource {
 			};
 			if !cancellation.is_cancelled()
 				&& let Some(voxels) = voxels.filter(|voxels| !voxels.is_empty()) {
-				handle.voxels(request_id, grid, region, lod, generation, voxels);
+				sink.voxels(region, lod, voxels);
 			}
-			handle.voxels_loaded(request_id, generation);
 		});
-		coverage
 	}
 
-	fn request_presence(&mut self, request_id: RequestId, _cancellation: CancellationToken, grid: GridId) {
-		let handle = self.handle.get().expect("tree source was not initialized");
+	fn request_presence(&mut self, grid: GridId, sink: PresenceSink) {
 		if self.is_mine(grid) {
-			handle.presence(request_id, grid, self.bounds);
+			sink.region(self.bounds);
 		}
-		handle.presence_loaded(request_id);
-	}
-
-	fn acquire_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		if !self.is_mine(grid) { return; }
-		self.forgotten.remember_area(grid, region);
-	}
-
-	fn relinquish_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		if !self.is_mine(grid) { return; }
-		self.forgotten.forget_area(grid, region);
 	}
 }
 
@@ -205,12 +168,9 @@ fn spawn_tree(mut commands: Commands, tree: Res<TreeGrid>) {
 	commands.entity(body).add_child(grid);
 }
 
-impl SourceMass for TreeSource {
-	fn take_mass_updates(&mut self, _readers: &VoxelMassReaders) -> Vec<SourceMassUpdate> {
-		let Some(&grid) = self.grid.get() else { return Vec::new() };
-		let Some(mass) = self.pending_mass.take() else { return Vec::new() };
-		let source_id = self.handle.get().expect("tree source was not initialized").id();
-		vec![SourceMassUpdate::new(source_id, grid, MassProperties::ZERO, mass, MassError::ZERO)]
+impl VoxelMassSource for TreeSource {
+	fn grid_mass(&mut self, grid: GridId, _readers: &VoxelMassReaders) -> Option<MassPart> {
+		self.is_mine(grid).then_some(MassPart { properties: self.mass, error: MassError::ZERO })
 	}
 }
 

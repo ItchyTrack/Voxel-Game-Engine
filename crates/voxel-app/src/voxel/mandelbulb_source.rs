@@ -4,13 +4,11 @@ use bevy::prelude::*;
 use voxel_data::grid::Grid;
 use voxel_trees::sdf::Sdf;
 use voxel_data::voxels::{VoxelRef, VoxelType};
-use voxel_sources::SourceManager;
 use voxel_sources::edit::GridEditIdManager;
 use voxel_lightyear::ReplicateVoxels;
-use voxel_streaming::RequestChunkPresence;
 
 use basic_voxel::{BasicVoxel, LodVoxel};
-use voxel_content::{SdfSource, SdfSourceOptions, VoxelSdf};
+use voxel_content::{SdfGrid, SdfSourceOptions, VoxelSdf};
 
 const POWER: f32 = 8.0;
 const ITERATIONS: u32 = 8;
@@ -97,18 +95,15 @@ impl VoxelSdf for MandelbulbSdf {
 	}
 }
 
-pub fn spawn_mandelbulb_grid(mut commands: Commands, mut source: ResMut<SourceManager>) {
-	let entity = commands
-		.spawn((
-			Transform::from_translation(Vec3::new(0.0, 0.0, -1000.0)),
-			Grid::new::<BasicVoxel>(),
-			GridEditIdManager::default(),
-			RequestChunkPresence,
-			ReplicateVoxels,
-		))
-		.id();
-	source.get_source_mut::<SdfSource>().unwrap().set_grid_sdf_with_options(entity, MandelbulbSdf::default(), SdfSourceOptions {
-		cost: COST,
-		sample_radius_scale: 1.0,
-	});
+pub fn spawn_mandelbulb_grid(mut commands: Commands) {
+	commands.spawn((
+		Transform::from_translation(Vec3::new(0.0, 0.0, -1000.0)),
+		Grid::new::<BasicVoxel>(),
+		GridEditIdManager::default(),
+		SdfGrid::with_options(MandelbulbSdf::default(), SdfSourceOptions {
+			cost: COST,
+			sample_radius_scale: 1.0,
+		}),
+		ReplicateVoxels,
+	));
 }

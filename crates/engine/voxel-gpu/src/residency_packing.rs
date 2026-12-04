@@ -1,6 +1,5 @@
-use std::collections::HashMap;
-
 use bevy::ecs::entity::Entity;
+use rustc_hash::FxHashMap;
 
 fn align_up(value: u32, alignment: u32) -> u32 {
 	value.next_multiple_of(alignment)
@@ -34,7 +33,7 @@ pub struct CopyRegion {
 pub struct ResidencyPlan {
 	pub required_capacity: u64,
 	pub copy_regions: Vec<CopyRegion>,
-	pub offsets: HashMap<Entity, u32>,
+	pub offsets: FxHashMap<Entity, u32>,
 	pub slot_entries: Vec<SlotEntry>,
 }
 
@@ -48,7 +47,7 @@ const NO_DESIRED_INDEX: usize = usize::MAX;
 const NO_DST_OFFSET: u32 = u32::MAX;
 
 pub fn plan_residency(
-	previous_slot_entries: &[SlotEntry], previous_slot_entry_indices: &HashMap<Entity, usize>, desired_entries: &[PendingUpload], alignment: u32,
+	previous_slot_entries: &[SlotEntry], previous_slot_entry_indices: &FxHashMap<Entity, usize>, desired_entries: &[PendingUpload], alignment: u32,
 	move_call_budget: usize,
 ) -> ResidencyPlan {
 	let mut retained_previous_to_desired = vec![NO_DESIRED_INDEX; previous_slot_entries.len()];
@@ -241,9 +240,8 @@ fn insert_hole(holes: &mut Vec<Hole>, hole: Hole) {
 
 #[cfg(test)]
 mod tests {
-	use std::collections::HashMap;
-
 	use bevy::ecs::entity::Entity;
+use rustc_hash::FxHashMap;
 
 	use super::{plan_residency, PendingUpload, SlotEntry};
 
@@ -251,7 +249,7 @@ mod tests {
 		Entity::from_bits(bits)
 	}
 
-	fn slot_entry_indices(entries: &[SlotEntry]) -> HashMap<Entity, usize> {
+	fn slot_entry_indices(entries: &[SlotEntry]) -> FxHashMap<Entity, usize> {
 		entries.iter().enumerate().map(|(index, entry)| (entry.entity, index)).collect()
 	}
 

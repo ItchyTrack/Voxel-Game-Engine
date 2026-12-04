@@ -1,6 +1,7 @@
-use std::{collections::HashMap, sync::{Arc, RwLock}};
+use std::sync::{Arc, RwLock};
 
 use bevy::prelude::Resource;
+use rustc_hash::FxHashMap;
 use voxel_data::voxels::{VoxelTypeId, Voxels};
 
 use bile_math::NonZeroRegion;
@@ -15,7 +16,7 @@ pub trait TileVoxelReducer: Send + Sync + 'static {
 
 #[derive(Resource, Clone, Default)]
 pub struct TileVoxelReducerRegistry {
-	reducers: Arc<RwLock<HashMap<(VoxelTypeId, VoxelTypeId), Arc<dyn TileVoxelReducer>>>>,
+	reducers: Arc<RwLock<FxHashMap<(VoxelTypeId, VoxelTypeId), Arc<dyn TileVoxelReducer>>>>,
 }
 
 impl TileVoxelReducerRegistry {
@@ -30,11 +31,11 @@ impl TileVoxelReducerRegistry {
 		area: NonZeroRegion,
 		output_lod: u8,
 		output_type: VoxelTypeId,
-		inputs: &[VoxelRegionResult],
+		inputs: &[Arc<VoxelRegionResult>],
 	) -> Option<Voxels> {
 		let mut exact = Vec::new();
 		let mut groups: Vec<(VoxelTypeId, Vec<&VoxelRegionResult>)> = Vec::new();
-		for input in inputs {
+		for input in inputs.iter().map(|input| &**input) {
 			let input_type = input.voxels.voxel_type_id();
 			if input.lod == output_lod && input_type == output_type {
 				exact.push(input);

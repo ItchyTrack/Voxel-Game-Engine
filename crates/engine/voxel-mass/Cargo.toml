@@ -8,6 +8,9 @@ bevy = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 bile-math = { workspace = true }
+bile-data = { workspace = true }
+bile-components = { workspace = true }
+bevy-trait-query = { workspace = true }
 voxel-data = { workspace = true }
 voxel-sources = { workspace = true }
 voxel-trees = { workspace = true }

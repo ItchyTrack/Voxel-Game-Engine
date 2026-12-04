@@ -3,16 +3,15 @@ use std::sync::{Arc, OnceLock};
 
 use bevy::prelude::*;
 use basic_voxel::{BasicVoxel, LodVoxel};
-use bile_math::NonZeroRegion;
-use tile_data::{chunk_region, chunks_in};
+use tile_data::chunk_region;
 use voxel_data::voxels::VoxelType;
-use voxel_data::{grid::{Grid, GridId}, voxels::VoxelTypeId};
+use voxel_data::grid::{Grid, GridId};
 use voxel_physics::{components::VoxelCollider, IsStatic, RigidBody};
 use voxel_lightyear::ReplicateVoxels;
-use voxel_mass::{MassError, MassProperties, SourceMass, SourceMassUpdate, SourceMassAppExt, VoxelMass, VoxelMassReaders};
-use voxel_sources::{ForgottenChunks, ChunkSource, RequestId, SourceCoverage, SourceHandle, VoxelSourcesAppExt, edit::{GridEditIdManager, GridGeneration}};
+use voxel_mass::{MassError, MassPart, VoxelMass, VoxelMassReaders, VoxelMassSource, VoxelMassSourceAppExt};
+use voxel_sources::{PresenceSink, SourceRequest, VoxelSink, VoxelSource, VoxelSourcesAppExt, edit::GridEditIdManager};
 use voxel_streaming::bounds_of_chunks;
-use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
+use voxel_tasks::AsyncPriorityTaskPool;
 
 use super::generation::{build_planet_region, planet_mass_properties, planet_voxel, planet_lod_voxel};
 use super::tiles::{planet_tiles, tile_has_chunk};
@@ -23,15 +22,10 @@ impl Plugin for ProceduralPlanetPlugin {
 	fn build(&self, app: &mut App) {
 		let _ = planet_tiles();
 		let grids = Arc::new(OnceLock::new());
-		app.register_voxel_source(ProceduralPlanetSource {
-			grids: grids.clone(),
-			handle: OnceLock::new(),
-			forgotten: ForgottenChunks::default(),
-			mass_initialized: false,
-		})
-		.insert_resource(PlanetGridMap { grids })
-		.add_systems(Startup, spawn_planet)
-		.register_source_mass::<ProceduralPlanetSource>();
+		app.add_voxel_source(ProceduralPlanetSource { grids: grids.clone() })
+			.add_voxel_mass_source::<ProceduralPlanetSource>()
+			.insert_resource(PlanetGridMap { grids })
+			.add_systems(Startup, spawn_planet);
 	}
 }
 
@@ -42,9 +36,6 @@ struct PlanetGridMap {
 
 struct ProceduralPlanetSource {
 	grids: Arc<OnceLock<HashMap<GridId, usize>>>,
-	handle: OnceLock<SourceHandle>,
-	forgotten: ForgottenChunks,
-	mass_initialized: bool,
 }
 
 impl ProceduralPlanetSource {
@@ -53,33 +44,18 @@ impl ProceduralPlanetSource {
 	}
 }
 
-impl ChunkSource for ProceduralPlanetSource {
-	fn init(&mut self, handle: SourceHandle) {
-		let _ = self.handle.set(handle);
+impl VoxelSource for ProceduralPlanetSource {
+	fn serves(&self, grid: GridId) -> bool {
+		self.tile_index(grid).is_some_and(|tile_index| planet_tiles().get(tile_index).is_some())
 	}
 
-	fn request_voxels(
-		&mut self,
-		request_id: RequestId,
-		cancellation: &CancellationToken,
-		grid: GridId,
-		region: NonZeroRegion,
-		lod: u8,
-		voxel_type: Option<VoxelTypeId>,
-		generation: GridGeneration,
-	) -> SourceCoverage {
-		if cancellation.is_cancelled() { return SourceCoverage::None; }
-		let Some(tile_index) = self.tile_index(grid) else { return SourceCoverage::None };
-		let Some(tile) = planet_tiles().get(tile_index) else { return SourceCoverage::None };
-
-		let owned_chunks: Vec<_> = chunks_in(region).filter(|&chunk| tile_has_chunk(tile, chunk) && !self.forgotten.contains(grid, chunk)).collect();
-		let coverage = if owned_chunks.is_empty() {
-			return SourceCoverage::None;
-		} else if owned_chunks.len() == chunks_in(region).count() {
-			SourceCoverage::All
-		} else {
-			SourceCoverage::Some
-		};
+	fn request_voxels(&mut self, request: SourceRequest, sink: VoxelSink) {
+		let SourceRequest { request, owned_chunks, cancellation } = request;
+		let Some(tile_index) = self.tile_index(request.grid) else { return };
+		let Some(tile) = planet_tiles().get(tile_index) else { return };
+		let owned_chunks: Vec<_> = owned_chunks.into_iter().filter(|&chunk| tile_has_chunk(tile, chunk)).collect();
+		if owned_chunks.is_empty() { return; }
+		let (region, lod, voxel_type) = (request.area, request.lod, request.voxel_type);
 
 		let use_basic_voxel = match voxel_type {
 			Some(id) if id == BasicVoxel::TYPE_INFO.id && lod == 0 => true,
@@ -87,8 +63,6 @@ impl ChunkSource for ProceduralPlanetSource {
 			_ => lod == 0,
 		};
 
-		let handle = self.handle.get().expect("planet source was not initialized").clone();
-		let cancellation = cancellation.clone();
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
 			let _span = bevy::log::info_span!("PlanetSource build").entered();
 			let voxels = if use_basic_voxel {
@@ -97,34 +71,18 @@ impl ChunkSource for ProceduralPlanetSource {
 				build_planet_region(tile_index, region, &owned_chunks, lod, &cancellation, planet_lod_voxel)
 			};
 			if !cancellation.is_cancelled() && let Some(voxels) = voxels {
-				handle.voxels(request_id, grid, region, lod, generation, voxels);
+				sink.voxels(region, lod, voxels);
 			}
-			handle.voxels_loaded(request_id, generation);
 		});
-		coverage
 	}
 
-	fn request_presence(&mut self, request_id: RequestId, _cancellation: CancellationToken, grid: GridId) {
-		let handle = self.handle.get().expect("planet source was not initialized");
+	fn request_presence(&mut self, grid: GridId, sink: PresenceSink) {
 		if let Some(tile_index) = self.tile_index(grid)
 			&& let Some(tile) = planet_tiles().get(tile_index) {
 			for &chunk in &tile.present_chunks {
-				handle.presence(request_id, grid, chunk_region(chunk));
+				sink.region(chunk_region(chunk));
 			}
 		}
-		handle.presence_loaded(request_id);
-	}
-
-	fn acquire_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		let Some(tile_index) = self.tile_index(grid) else { return };
-		if planet_tiles().get(tile_index).is_none() { return; }
-		self.forgotten.remember_area(grid, region);
-	}
-
-	fn relinquish_ownership(&mut self, grid: GridId, region: NonZeroRegion) {
-		let Some(tile_index) = self.tile_index(grid) else { return };
-		if planet_tiles().get(tile_index).is_none() { return; }
-		self.forgotten.forget_area(grid, region);
 	}
 }
 
@@ -167,15 +125,9 @@ fn spawn_planet(mut commands: Commands, grids: Res<PlanetGridMap>) {
 	let _ = grids.grids.set(grid_map);
 }
 
-impl SourceMass for ProceduralPlanetSource {
-	fn take_mass_updates(&mut self, _readers: &VoxelMassReaders) -> Vec<SourceMassUpdate> {
-		if self.mass_initialized { return Vec::new(); }
-		let Some(grids) = self.grids.get() else { return Vec::new() };
-		let source_id = self.handle.get().expect("planet source was not initialized").id();
-		let mass_updates = grids.iter().map(|(&grid, &tile)| {
-			SourceMassUpdate::new(source_id, grid, MassProperties::ZERO, planet_mass_properties(&planet_tiles()[tile]), MassError::ZERO)
-		}).collect();
-		self.mass_initialized = true;
-		mass_updates
+impl VoxelMassSource for ProceduralPlanetSource {
+	fn grid_mass(&mut self, grid: GridId, _readers: &VoxelMassReaders) -> Option<MassPart> {
+		let tile = planet_tiles().get(self.tile_index(grid)?)?;
+		Some(MassPart { properties: planet_mass_properties(tile), error: MassError::ZERO })
 	}
 }

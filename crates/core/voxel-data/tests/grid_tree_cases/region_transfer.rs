@@ -1,6 +1,6 @@
 use super::{assert_matches_oracle, lcg, p, tree_voxels};
 use bevy::math::{I16Vec3, IVec3};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use voxel_data::{grid_tree::NonZeroRegion, voxel_grid_tree::VoxelGridTree};
 
 fn in_half_open_region(pos: I16Vec3, min: I16Vec3, size: IVec3) -> bool {
@@ -44,7 +44,7 @@ fn split_region_partial_uniform_cell_matches_oracle() {
 	let moved = tree.split_region(NonZeroRegion::new(region_min.as_ivec3(), region_size).unwrap());
 
 	let mut source_oracle = before.clone();
-	let mut moved_oracle = HashMap::new();
+	let mut moved_oracle = FxHashMap::new();
 	for (pos, value) in before {
 		if in_half_open_region(pos, region_min, region_size) {
 			moved_oracle.insert(pos, value);
@@ -160,7 +160,7 @@ fn split_then_merge_with_offset_matches_oracle() {
 #[test]
 fn randomized_split_and_merge_match_oracle() {
 	let mut tree = VoxelGridTree::new();
-	let mut oracle = HashMap::new();
+	let mut oracle = FxHashMap::new();
 	let mut seed = 0x1234_5678_abcd_ef01;
 	for _ in 0..400 {
 		let min = p((lcg(&mut seed) % 24) as i16 - 12, (lcg(&mut seed) % 24) as i16 - 12, (lcg(&mut seed) % 24) as i16 - 12);

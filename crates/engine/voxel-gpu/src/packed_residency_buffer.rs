@@ -1,7 +1,6 @@
-use std::collections::HashMap;
-
 use bevy::ecs::entity::Entity;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
+use rustc_hash::FxHashMap;
 use crate::wgpu_wrapper::WgpuWrapper;
 
 use crate::packed_dynamic_buffer::PackedDynamicBuffer;
@@ -48,9 +47,9 @@ pub struct PackedResidencyBuffer<const SLOTS: usize> {
 	capacity: u64,
 	binding_limit: u64,
 	current: usize,
-	offsets: HashMap<Entity, u32>,
+	offsets: FxHashMap<Entity, u32>,
 	slot_entries: Vec<Vec<SlotEntry>>,
-	slot_entry_indices: Vec<HashMap<Entity, usize>>,
+	slot_entry_indices: Vec<FxHashMap<Entity, usize>>,
 }
 
 impl<const SLOTS: usize> PackedResidencyBuffer<SLOTS> {
@@ -71,7 +70,7 @@ impl<const SLOTS: usize> PackedResidencyBuffer<SLOTS> {
 			capacity: INITIAL_CAPACITY,
 			binding_limit: raw_device.limits().max_storage_buffer_binding_size,
 			current: 0,
-			offsets: HashMap::new(),
+			offsets: FxHashMap::default(),
 			slot_entries: Self::create_slot_entry_lists(),
 			slot_entry_indices: Self::create_slot_entry_index_maps(),
 			device,
@@ -84,7 +83,7 @@ impl<const SLOTS: usize> PackedResidencyBuffer<SLOTS> {
 
 	pub fn binding_limit(&self) -> u64 { self.binding_limit }
 	pub fn alignment(&self) -> u32 { self.alignment }
-	pub fn offsets(&self) -> &HashMap<Entity, u32> { &self.offsets }
+	pub fn offsets(&self) -> &FxHashMap<Entity, u32> { &self.offsets }
 	pub fn buffer(&self) -> &GpuBuffer { &self.slots[self.current] }
 
 	fn prepare_upload(&mut self, mut entries: Vec<PendingUpload>) -> Vec<CopyRegion> {
@@ -99,7 +98,7 @@ impl<const SLOTS: usize> PackedResidencyBuffer<SLOTS> {
 			COMPACTION_MOVE_CALL_BUDGET,
 		);
 		if plan.required_capacity > self.binding_limit {
-			plan = plan_residency(&[], &HashMap::new(), &entries, self.alignment, 0);
+			plan = plan_residency(&[], &FxHashMap::default(), &entries, self.alignment, 0);
 		}
 		if plan.required_capacity > self.capacity {
 			self.ensure_capacity(plan.required_capacity);
@@ -144,8 +143,8 @@ impl<const SLOTS: usize> PackedResidencyBuffer<SLOTS> {
 		(0..SLOTS).map(|_| Vec::new()).collect()
 	}
 
-	fn create_slot_entry_index_maps() -> Vec<HashMap<Entity, usize>> {
-		(0..SLOTS).map(|_| HashMap::new()).collect()
+	fn create_slot_entry_index_maps() -> Vec<FxHashMap<Entity, usize>> {
+		(0..SLOTS).map(|_| FxHashMap::default()).collect()
 	}
 
 	fn ensure_capacity(&mut self, bytes: u64) {

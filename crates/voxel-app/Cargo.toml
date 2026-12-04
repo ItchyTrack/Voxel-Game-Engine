@@ -8,14 +8,20 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-gpu_profiling = []
 tracy = [
 	"dep:tracing-tracy",
 	"bevy/trace",
+	"bile-data/tracy",
+	"bile-region-loader/tracy",
 	"voxel-data/tracy",
-	"voxel-physics/tracy",
-	"voxel-gpu/tracy",
 	"voxel-sources/tracy",
+	"voxel-streaming/tracy",
+	"voxel-tasks/tracy",
+	"voxel-trees/tracy",
+	"voxel-gpu/tracy",
+	"voxel-lightyear/tracy",
+	"voxel-physics/tracy",
+	"voxel-ray-renderer/tracy",
 	"tracy-client/enable",
 ]
 
@@ -32,6 +38,8 @@ tracy-client = { workspace = true }
 lightyear = { version = "0.31.0", features = ["udp", "netcode"] }
 serde = { version = "1.0", features = ["derive"] }
 bile-math = { workspace = true }
+bile-data = { workspace = true }
+bile-region-loader = { workspace = true }
 voxel-tasks = { workspace = true }
 voxel-trees = { workspace = true }
 voxel-data = { workspace = true }

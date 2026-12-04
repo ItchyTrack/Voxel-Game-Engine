@@ -11,6 +11,7 @@ tracy = ["tracy-client/enable"]
 bevy = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 tracy-client = { workspace = true }
+rustc-hash = { workspace = true }
 lightyear = "0.31.0"
 postcard = { version = "1.1", features = ["use-std"] }
 bile-math = { workspace = true }
