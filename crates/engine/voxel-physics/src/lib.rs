@@ -81,7 +81,12 @@ pub fn physics_mass_ready(
 	})
 }
 
-pub fn physics_simulation_enabled(enabled: Res<PhysicsSimulationEnabled>) -> bool { enabled.0 }
+pub fn run_tile_schedule(world: &mut World) {
+	world.run_schedule(bile_tiles::BileTilesSchedule);
+	world.run_schedule(bile_data::BileDataSchedule);
+}
+
+fn physics_simulation_enabled(enabled: Res<PhysicsSimulationEnabled>) -> bool { enabled.0 }
 
 impl VoxelPhysicsAppExt for App {
 	fn add_physics_apply_systems<M>(
@@ -170,7 +175,7 @@ impl Plugin for VoxelPhysicsPlugin {
 			)
 			.add_systems(
 				FixedUpdate,
-				voxel_streaming::run_tile_schedule
+				run_tile_schedule
 					.run_if(physics_simulation_enabled)
 					.after(collision::chunk_requests::request_collision_chunks)
 					.before(collision::chunk_requests::receive_collision_tiles),

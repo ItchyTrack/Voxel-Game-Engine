@@ -4,14 +4,43 @@ mod client_rendering;
 pub use camera_tiles::{CameraTileLoader, CameraTileSettings, CameraTiles, FreezeCameraVoxelLoader, GridRenderClass};
 
 use bevy::app::{PluginGroup, PluginGroupBuilder};
-use voxel_data::VoxelDataPlugin;
+use bevy::prelude::*;
+use bile_tiles::{TileDataPlugin, TileInstances, TileKey};
+use voxel_data::{VoxelDataPlugin, grid::Grid};
 use voxel_gpu::GpuVoxelDataPlugin;
 use voxel_lightyear::VoxelLightyearPlugins;
 use voxel_mass::VoxelMassPlugin;
 use voxel_physics::VoxelPhysicsPlugin;
-use voxel_streaming::VoxelStreamingPlugin;
+use voxel_sources::VoxelSourcesPlugin;
 
 use crate::client_rendering::ClientRenderingPlugins;
+
+fn place_tile(add: On<Add<TileKey>>, keys: Query<&TileKey>, mut commands: Commands) {
+	let Ok(key) = keys.get(add.entity) else { return };
+	commands.entity(add.entity).insert(Transform::from_translation(key.min().as_vec3()));
+}
+
+#[derive(Default)]
+struct VoxelTileSetupPlugin;
+
+impl Plugin for VoxelTileSetupPlugin {
+	fn build(&self, app: &mut App) {
+		if !app.is_plugin_added::<VoxelSourcesPlugin>() {
+			app.add_plugins(VoxelSourcesPlugin);
+		}
+		if !app.is_plugin_added::<TileDataPlugin>() {
+			app.add_plugins(TileDataPlugin);
+		}
+		app.register_required_components::<Grid, TileInstances>();
+		app.add_message::<bile_components::ComponentResolved>()
+			.add_observer(place_tile)
+			.add_systems(
+				PostUpdate,
+				bevy::transform::systems::propagate_transforms_for::<Added<TileKey>>
+					.after(bevy::transform::TransformSystems::Propagate),
+			);
+	}
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VoxelEngineMode {
@@ -30,7 +59,7 @@ impl PluginGroup for VoxelEnginePlugins {
 		let group = PluginGroupBuilder::start::<Self>()
 			.add(GpuVoxelDataPlugin)
 			.add(VoxelDataPlugin)
-			.add(VoxelStreamingPlugin)
+			.add(VoxelTileSetupPlugin)
 			.add(VoxelMassPlugin { authoritative: self.mode != VoxelEngineMode::Client })
 			.add(VoxelPhysicsPlugin { simulation_enabled: self.mode != VoxelEngineMode::Client });
 

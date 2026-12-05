@@ -6,12 +6,14 @@ edition = "2024"
 [dependencies]
 bevy = { workspace = true }
 voxel-data = { workspace = true }
-voxel-streaming = { workspace = true }
+voxel-sources = { workspace = true }
 voxel-lightyear = { workspace = true }
 voxel-physics = { workspace = true }
 voxel-mass = { workspace = true }
 voxel-gpu = { workspace = true }
 bile-math = { workspace = true }
+bile-components = { workspace = true }
+bile-tiles = { workspace = true }
 bile-region-loader = { workspace = true }
 tile-data = { workspace = true }
 voxel-ray-renderer = { workspace = true }

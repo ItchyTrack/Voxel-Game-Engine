@@ -3,8 +3,7 @@ use basic_voxel::BasicVoxel;
 use voxel_content::{StreamingVoxels, VoxelStoreSource};
 use voxel_data::grid::Grid;
 use voxel_lightyear::ReplicateVoxels;
-use voxel_sources::edit::GridEditIdManager;
-use voxel_streaming::bounds_of_chunks;
+use voxel_sources::{bounds_of_chunks, edit::GridEditIdManager};
 
 pub fn spawn_grid(
 	commands: &mut Commands,

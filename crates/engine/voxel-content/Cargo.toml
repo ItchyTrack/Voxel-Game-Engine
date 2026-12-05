@@ -18,7 +18,6 @@ voxel-trees = { workspace = true }
 voxel-data = { workspace = true }
 tile-data = { workspace = true }
 voxel-sources = { workspace = true }
-voxel-streaming = { workspace = true }
 voxel-mass = { workspace = true }
 
 [lints]

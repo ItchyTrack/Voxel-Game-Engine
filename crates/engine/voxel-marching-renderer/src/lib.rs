@@ -12,17 +12,31 @@ mod shader_sources;
 
 use bevy::app::{App, Plugin};
 use bevy::core_pipeline::core_3d::Opaque3d;
+use bevy::ecs::component::ComponentIdFor;
 use bevy::prelude::*;
 use bevy::render::{
 	ExtractSchedule, Render, RenderApp, RenderSystems,
 	render_phase::AddRenderCommand,
 };
+use bile_components::AddComponentData;
+use bile_data::async_compute::simple::BileAddAsyncComputeSimple;
+use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
 use ::tile_data::TileVoxelReducerRegistry;
 use voxel_gpu::{SlangShader, SlangShaderSettings};
-use voxel_streaming::TileBuilderAppExt;
 
 #[derive(Component)]
 pub struct MarchingShader;
+
+fn decide_marching_components(
+	mut commands: Commands,
+	class: ComponentIdFor<tile_data::MarchingTileClass>,
+	tiles: Query<(Entity, &TileKey, &ChildOf), Added<tile_data::MarchingTileClass>>,
+) {
+	let class_id = class.get();
+	for (entity, &tile_key, child_of) in &tiles {
+		commands.entity(entity).add_desired_component::<tile_data::MarchingTile>(class_id, (child_of.parent(), tile_key));
+	}
+}
 
 #[derive(Default)]
 pub struct VoxelMarchingRendererPlugin;
@@ -35,14 +49,17 @@ impl Plugin for VoxelMarchingRendererPlugin {
 			.load_builder()
 			.with_settings(move |current: &mut SlangShaderSettings| *current = settings.clone())
 			.load(shader_sources::ROOT_SHADER_ASSET);
+		app.world_mut().register_component::<tile_data::MarchingTileClass>();
 		app.init_resource::<gpu_data::MarchingWorldGpuData>()
 			.init_resource::<TileVoxelReducerRegistry>()
-			.register_tile_class_component::<tile_data::MarchingTileClass, tile_data::MarchingTileData>()
+			.register_tile_class::<tile_data::MarchingTileClass>()
+			.add_component_data::<tile_data::MarchingTile>()
+			.add_systems(BileTilesSchedule, decide_marching_components.in_set(BileTilesSystemSet::UpdateWantedComponents))
 			.add_systems(Update, gpu_data::collect_marching_gpu_garbage);
 
 		let gpu = app.world().resource::<gpu_data::MarchingWorldGpuData>().clone();
 		let reducers = app.world().resource::<TileVoxelReducerRegistry>().clone();
-		app.register_tile_builder(tile_data::MarchingTileBuilder { gpu, reducers });
+		app.add_async_compute_simple(tile_data::MarchingTileBuilder { gpu, reducers });
 
 		let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
 		render_app.world_mut().spawn((MarchingShader, SlangShader::new(shader)));

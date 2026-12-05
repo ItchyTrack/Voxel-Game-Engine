@@ -5,12 +5,15 @@ edition = "2024"
 
 [dependencies]
 bevy = { workspace = true }
+bevy-trait-query = { workspace = true }
+rustc-hash = { workspace = true }
+bile-data = { workspace = true }
+bile-components = { workspace = true }
+bile-tiles = { workspace = true }
 voxel-trees = { workspace = true }
 voxel-data = { workspace = true }
 tile-data = { workspace = true }
-bile-tiles = { workspace = true }
 voxel-sources = { workspace = true }
-voxel-streaming = { workspace = true }
 
 [lints]
 workspace = true

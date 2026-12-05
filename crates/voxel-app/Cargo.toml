@@ -15,7 +15,6 @@ tracy = [
 	"bile-region-loader/tracy",
 	"voxel-data/tracy",
 	"voxel-sources/tracy",
-	"voxel-streaming/tracy",
 	"voxel-tasks/tracy",
 	"voxel-trees/tracy",
 	"voxel-gpu/tracy",
@@ -47,7 +46,6 @@ voxel-trees = { workspace = true }
 voxel-data = { workspace = true }
 tile-data = { workspace = true }
 voxel-sources = { workspace = true }
-voxel-streaming = { workspace = true }
 voxel-query = { workspace = true }
 voxel-physics = { workspace = true }
 voxel-mass = { workspace = true }

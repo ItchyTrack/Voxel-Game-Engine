@@ -18,8 +18,7 @@ use voxel_data::grid::{Grid, GridId};
 use voxel_physics::{components::VoxelCollider, IsStatic, RigidBody};
 use voxel_lightyear::ReplicateVoxels;
 use voxel_mass::{ChunkMassTransferred, GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin};
-use voxel_sources::{SourceId, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSourceChanged, VoxelSourcesPlugin, edit::GridEditIdManager};
-use voxel_streaming::bounds_of_chunks;
+use voxel_sources::{SourceId, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSourceChanged, VoxelSourcesPlugin, bounds_of_chunks, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 
 use super::generation::{build_planet_region, planet_mass_properties, planet_voxel, planet_lod_voxel};

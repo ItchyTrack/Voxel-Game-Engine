@@ -11,7 +11,8 @@ mod voxel_raster_renderer;
 mod voxel_raster_renderer_resource;
 
 use bevy::app::{App, Plugin};
-use bevy::prelude::Component;
+use bevy::ecs::component::ComponentIdFor;
+use bevy::prelude::{Added, ChildOf, Commands, Component, Entity, Query};
 use bevy::ecs::schedule::IntoScheduleConfigs;
 use bevy::core_pipeline::core_3d::Opaque3d;
 use bevy::render::{
@@ -19,9 +20,11 @@ use bevy::render::{
 	render_phase::AddRenderCommand,
 };
 
+use bile_components::AddComponentData;
+use bile_data::async_compute::simple::BileAddAsyncComputeSimple;
+use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
 use ::tile_data::TileVoxelReducerRegistry;
 use voxel_data::{VoxelDataPlugin, voxels::VoxelTypeId};
-use voxel_streaming::TileBuilderAppExt;
 use voxel_gpu::{
 	GpuVoxelDataPlugin, SlangShader,
 	VoxelGpuDataReaders, VoxelGpuShaderTypes,
@@ -44,7 +47,18 @@ impl VoxelRasterTileAppExt for App {
 			readers: self.world().resource::<VoxelGpuDataReaders>().clone(),
 			reducers: self.world().resource::<TileVoxelReducerRegistry>().clone(),
 		};
-		self.register_tile_builder(builder)
+		self.add_async_compute_simple(builder)
+	}
+}
+
+fn decide_raster_components(
+	mut commands: Commands,
+	class: ComponentIdFor<tile_data::RasterTileClass>,
+	tiles: Query<(Entity, &TileKey, &ChildOf), Added<tile_data::RasterTileClass>>,
+) {
+	let class_id = class.get();
+	for (entity, &tile_key, child_of) in &tiles {
+		commands.entity(entity).add_desired_component::<tile_data::RasterTile>(class_id, (child_of.parent(), tile_key));
 	}
 }
 
@@ -60,8 +74,11 @@ impl Plugin for VoxelRasterRendererPlugin {
 		if !app.is_plugin_added::<GpuVoxelDataPlugin>() {
 			app.add_plugins(GpuVoxelDataPlugin);
 		}
+		app.world_mut().register_component::<tile_data::RasterTileClass>();
 		app.init_resource::<gpu_data::RasterWorldGpuData>()
-			.register_tile_class_component::<tile_data::RasterTileClass, tile_data::RasterTileData>();
+			.register_tile_class::<tile_data::RasterTileClass>()
+			.add_component_data::<tile_data::RasterTile>()
+			.add_systems(BileTilesSchedule, decide_raster_components.in_set(BileTilesSystemSet::UpdateWantedComponents));
 		app.add_systems(bevy::prelude::Update, (
 			gpu_data::collect_raster_gpu_garbage,
 			shader_sources::reload_shader_on_type_change,

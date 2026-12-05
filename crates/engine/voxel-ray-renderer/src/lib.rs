@@ -16,7 +16,8 @@ mod shader_asset;
 mod shader_sources;
 
 use bevy::app::{App, Plugin};
-use bevy::prelude::{Camera3d, Component, Query};
+use bevy::ecs::component::ComponentIdFor;
+use bevy::prelude::{Added, Camera3d, ChildOf, Commands, Component, Entity, Query};
 use bevy::core_pipeline::core_3d::main_opaque_pass_3d;
 use bevy::core_pipeline::{Core3d, Core3dSystems};
 use bevy::ecs::schedule::IntoScheduleConfigs;
@@ -24,9 +25,11 @@ use bevy::render::extract_resource::ExtractResourcePlugin;
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::render::render_resource::TextureUsages;
 
+use bile_components::AddComponentData;
+use bile_data::async_compute::simple::BileAddAsyncComputeSimple;
+use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
 use ::tile_data::TileVoxelReducerRegistry;
 use voxel_data::{VoxelDataPlugin, voxels::VoxelTypeId};
-use voxel_streaming::TileBuilderAppExt;
 use voxel_gpu::{
 	GpuVoxelDataPlugin, SlangShader,
 	VoxelGpuDataReaders,
@@ -52,7 +55,18 @@ impl VoxelRayTileAppExt for App {
 			readers: self.world().resource::<VoxelGpuDataReaders>().clone(),
 			reducers: self.world().resource::<TileVoxelReducerRegistry>().clone(),
 		};
-		self.register_tile_builder(builder)
+		self.add_async_compute_simple(builder)
+	}
+}
+
+fn decide_ray_components(
+	mut commands: Commands,
+	class: ComponentIdFor<tile_data::RayTileClass>,
+	tiles: Query<(Entity, &TileKey, &ChildOf), Added<tile_data::RayTileClass>>,
+) {
+	let class_id = class.get();
+	for (entity, &tile_key, child_of) in &tiles {
+		commands.entity(entity).add_desired_component::<tile_data::RayTile>(class_id, (child_of.parent(), tile_key));
 	}
 }
 
@@ -94,8 +108,11 @@ impl Plugin for VoxelRayRendererPlugin {
 			app.add_plugins(GpuVoxelDataPlugin);
 		}
 		let render_stats = RenderStats::default();
+		app.world_mut().register_component::<tile_data::RayTileClass>();
 		app.init_resource::<gpu_data::RayWorldGpuData>()
-			.register_tile_class_component::<tile_data::RayTileClass, tile_data::RayTileData>();
+			.register_tile_class::<tile_data::RayTileClass>()
+			.add_component_data::<tile_data::RayTile>()
+			.add_systems(BileTilesSchedule, decide_ray_components.in_set(BileTilesSystemSet::UpdateWantedComponents));
 		app.insert_resource(render_stats.clone())
 			.init_resource::<GraphicsSettings>()
 			.add_systems(bevy::prelude::Last, configure_depth_texture_usage)

@@ -6,7 +6,8 @@ use bile_region_loader::RegionUpdated;
 use bile_scene::NodeBounds;
 use tile_data::chunk_origin;
 use voxel_data::grid::{Grid, GridId};
-use voxel_sources::{Gathered, StreamGatherer, VoxelPresence};
+
+use crate::{Gathered, StreamGatherer, VoxelPresence};
 
 /// Requests [`VoxelPresence`] for every grid and grows its [`NodeBounds`] to it. The request is kept, so edits that
 /// grow the presence grow the bounds too.
