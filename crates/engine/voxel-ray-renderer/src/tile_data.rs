@@ -1,8 +1,6 @@
-use std::future::Future;
-
-use bevy::{math::UVec3, prelude::{Component, Entity}};
+use bevy::{math::UVec3, prelude::{App, Component, Entity, In, Res}};
 use bile_components::ComponentData;
-use bile_data::{DataType, async_compute::{Before, simple::AsyncComputeSimple, streaming::Stream}};
+use bile_data::{DataType, async_compute::{BileAddAsyncComputeSimple, SimpleSender, Stream}};
 use bile_tiles::TileKey;
 use tile_data::TileVoxelReducerRegistry;
 use voxel_sources::{VoxelData, VoxelRegion, VoxelRequest};
@@ -44,54 +42,52 @@ impl ComponentData for RayTile {
 	type Component = RayTileData;
 }
 
-pub struct VoxelRayTileBuilder {
-	pub voxel_type: VoxelTypeId,
-	pub lod_levels: u8,
-	pub gpu: RayWorldGpuData,
-	pub readers: VoxelGpuDataReaders,
-	pub reducers: TileVoxelReducerRegistry,
-}
-
-impl AsyncComputeSimple for VoxelRayTileBuilder {
-	type Output = RayTile;
-	type Query = Before<Stream<VoxelData>>;
-
-	fn query_params(&self, &(grid, key): &(Entity, TileKey)) -> VoxelRequest {
-		VoxelRequest { grid, area: key.region, lod: key.lod.saturating_sub(self.lod_levels), voxel_type: Some(self.voxel_type) }
-	}
-
-	fn compute(&self, &(_grid, key): &(Entity, TileKey), inputs: Vec<VoxelRegion>) -> impl Future<Output = Option<RayTileData>> + Send + 'static {
-		let voxel_type = self.voxel_type;
-		let lod_levels = self.lod_levels;
-		let gpu = self.gpu.clone();
-		let readers = self.readers.clone();
-		let reducers = self.reducers.clone();
-		async move {
-			let region = key.region;
-			let voxel_lod = key.lod.saturating_sub(lod_levels);
-			let voxels = reducers.reduce(region, voxel_lod, voxel_type, &inputs)?;
-			let source_voxel_type = voxels.voxel_type_id();
-			assert!(
-				readers.contains(source_voxel_type),
-				"ray tile builder cannot generate voxel type {source_voxel_type:?}",
-			);
-			let (bounds_min, bounds_max) = voxels.bounding_box()?;
-			let placement = RayTilePlacement {
-				tree_root_pos: voxels.grid_tree().root_pos(),
-				bounds_min,
-				bounds_max,
-			};
-			let voxel_type = voxels.voxel_type_info();
-			let (tree, voxels) = make_gpu_grid_tree(voxels.grid_tree(), voxel_type, &readers);
-			let mut gpu = gpu.lock();
-			Some(RayTileData {
-				tree: gpu.trees.add_buffer(tree).expect("failed to allocate ray tile tree data"),
-				voxels: gpu.voxels.add_buffer(voxels).expect("failed to allocate ray tile voxel data"),
-				generation: gpu.next_generation(),
-				placement,
-				voxel_type,
-				voxel_lod,
-			})
-		}
-	}
+pub(crate) fn register(app: &mut App, voxel_type: VoxelTypeId, lod_levels: u8) {
+	app.compute_simple::<RayTile>()
+		.before::<Stream<VoxelData>>(move |&(grid, key)| VoxelRequest {
+			grid,
+			area: key.region,
+			lod: key.lod.saturating_sub(lod_levels),
+			voxel_type: Some(voxel_type),
+		})
+		.run(move |
+			In(((_grid, key), inputs, sender)): In<((Entity, TileKey), Vec<VoxelRegion>, SimpleSender<RayTile>)>,
+			gpu: Res<RayWorldGpuData>,
+			readers: Res<VoxelGpuDataReaders>,
+			reducers: Res<TileVoxelReducerRegistry>,
+		| {
+			let gpu = gpu.clone();
+			let readers = readers.clone();
+			let reducers = reducers.clone();
+			async move {
+				let result = (|| {
+					let region = key.region;
+					let voxel_lod = key.lod.saturating_sub(lod_levels);
+					let voxels = reducers.reduce(region, voxel_lod, voxel_type, &inputs)?;
+					let source_voxel_type = voxels.voxel_type_id();
+					assert!(
+						readers.contains(source_voxel_type),
+						"ray tile builder cannot generate voxel type {source_voxel_type:?}",
+					);
+					let (bounds_min, bounds_max) = voxels.bounding_box()?;
+					let placement = RayTilePlacement {
+						tree_root_pos: voxels.grid_tree().root_pos(),
+						bounds_min,
+						bounds_max,
+					};
+					let voxel_type = voxels.voxel_type_info();
+					let (tree, voxels) = make_gpu_grid_tree(voxels.grid_tree(), voxel_type, &readers);
+					let mut gpu = gpu.lock();
+					Some(RayTileData {
+						tree: gpu.trees.add_buffer(tree).expect("failed to allocate ray tile tree data"),
+						voxels: gpu.voxels.add_buffer(voxels).expect("failed to allocate ray tile voxel data"),
+						generation: gpu.next_generation(),
+						placement,
+						voxel_type,
+						voxel_lod,
+					})
+				})();
+				sender.pass(result);
+			}
+		});
 }

@@ -26,13 +26,11 @@ use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::render::render_resource::TextureUsages;
 
 use bile_components::AddComponentData;
-use bile_data::async_compute::simple::BileAddAsyncComputeSimple;
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
 use ::tile_data::TileVoxelReducerRegistry;
 use voxel_data::{VoxelDataPlugin, voxels::VoxelTypeId};
 use voxel_gpu::{
 	GpuVoxelDataPlugin, SlangShader,
-	VoxelGpuDataReaders,
 };
 
 use graphics_settings::GraphicsSettings;
@@ -48,14 +46,8 @@ pub trait VoxelRayTileAppExt {
 impl VoxelRayTileAppExt for App {
 	fn register_voxel_ray_builder(&mut self, voxel_type: VoxelTypeId, lod_levels: u8) -> &mut Self {
 		self.init_resource::<TileVoxelReducerRegistry>();
-		let builder = tile_data::VoxelRayTileBuilder {
-			voxel_type,
-			lod_levels,
-			gpu: self.world().resource::<gpu_data::RayWorldGpuData>().clone(),
-			readers: self.world().resource::<VoxelGpuDataReaders>().clone(),
-			reducers: self.world().resource::<TileVoxelReducerRegistry>().clone(),
-		};
-		self.add_async_compute_simple(builder)
+		tile_data::register(self, voxel_type, lod_levels);
+		self
 	}
 }
 

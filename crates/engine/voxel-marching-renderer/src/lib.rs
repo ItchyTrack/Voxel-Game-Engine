@@ -19,7 +19,6 @@ use bevy::render::{
 	render_phase::AddRenderCommand,
 };
 use bile_components::AddComponentData;
-use bile_data::async_compute::simple::BileAddAsyncComputeSimple;
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
 use ::tile_data::TileVoxelReducerRegistry;
 use voxel_gpu::{SlangShader, SlangShaderSettings};
@@ -57,9 +56,7 @@ impl Plugin for VoxelMarchingRendererPlugin {
 			.add_systems(BileTilesSchedule, decide_marching_components.in_set(BileTilesSystemSet::UpdateWantedComponents))
 			.add_systems(Update, gpu_data::collect_marching_gpu_garbage);
 
-		let gpu = app.world().resource::<gpu_data::MarchingWorldGpuData>().clone();
-		let reducers = app.world().resource::<TileVoxelReducerRegistry>().clone();
-		app.add_async_compute_simple(tile_data::MarchingTileBuilder { gpu, reducers });
+		tile_data::register(app);
 
 		let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
 		render_app.world_mut().spawn((MarchingShader, SlangShader::new(shader)));
