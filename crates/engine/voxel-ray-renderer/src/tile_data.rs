@@ -1,9 +1,9 @@
-use bevy::{math::UVec3, prelude::{App, Component, Entity, In, Res}};
+use bevy::{math::UVec3, prelude::{App, Component, Entity, Res}};
 use bile_components::ComponentData;
-use bile_data::{DataType, async_compute::{BileAddAsyncComputeSimple, SimpleSender, Stream}};
+use bile_data::{DataType, async_compute::{Before, BileAddAsyncComputeSimple, Params, SimpleSender, Stream}};
 use bile_tiles::TileKey;
 use tile_data::TileVoxelReducerRegistry;
-use voxel_sources::{VoxelData, VoxelRegion, VoxelRequest};
+use voxel_sources::{VoxelData, VoxelRequest};
 use voxel_data::voxels::{VoxelTypeId, VoxelTypeInfo};
 use voxel_gpu::{PackedBufferAllocation, VoxelGpuDataReaders};
 use voxel_trees::views::GridTreeView;
@@ -51,11 +51,14 @@ pub(crate) fn register(app: &mut App, voxel_type: VoxelTypeId, lod_levels: u8) {
 			voxel_type: Some(voxel_type),
 		})
 		.run(move |
-			In(((_grid, key), inputs, sender)): In<((Entity, TileKey), Vec<VoxelRegion>, SimpleSender<RayTile>)>,
+			params: Params<(Entity, TileKey)>,
+			inputs: Before<Stream<VoxelData>>,
+			sender: SimpleSender<RayTile>,
 			gpu: Res<RayWorldGpuData>,
 			readers: Res<VoxelGpuDataReaders>,
 			reducers: Res<TileVoxelReducerRegistry>,
 		| {
+			let (_grid, key) = *params;
 			let gpu = gpu.clone();
 			let readers = readers.clone();
 			let reducers = reducers.clone();

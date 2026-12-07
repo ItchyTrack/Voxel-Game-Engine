@@ -1,12 +1,12 @@
 use basic_voxel::MarchingVoxel;
-use bevy::{math::{IVec3, UVec3, Vec3}, prelude::{App, Component, Entity, In, Res}};
+use bevy::{math::{IVec3, UVec3, Vec3}, prelude::{App, Component, Entity, Res}};
 use bile_components::ComponentData;
-use bile_data::{DataType, async_compute::{BileAddAsyncComputeSimple, SimpleSender, Stream}};
+use bile_data::{DataType, async_compute::{Before, BileAddAsyncComputeSimple, Params, SimpleSender, Stream}};
 use bile_math::NonZeroRegion;
 use bile_tiles::TileKey;
 use tile_data::{CHUNK_SIZE, TileVoxelReducerRegistry};
 use voxel_data::voxels::VoxelType;
-use voxel_sources::{VoxelData, VoxelRegion, VoxelRequest};
+use voxel_sources::{VoxelData, VoxelRequest};
 
 use crate::{gpu_data::MarchingWorldGpuData, marching_cubes::make_marching_cubes_mesh_in_region};
 
@@ -49,10 +49,13 @@ pub(crate) fn register(app: &mut App) {
 			voxel_type: Some(MarchingVoxel::TYPE_INFO.id),
 		})
 		.run(|
-			In(((_grid, key), inputs, sender)): In<((Entity, TileKey), Vec<VoxelRegion>, SimpleSender<MarchingTile>)>,
+			params: Params<(Entity, TileKey)>,
+			inputs: Before<Stream<VoxelData>>,
+			sender: SimpleSender<MarchingTile>,
 			gpu: Res<MarchingWorldGpuData>,
 			reducers: Res<TileVoxelReducerRegistry>,
 		| {
+			let (_grid, key) = *params;
 			let gpu = gpu.clone();
 			let reducers = reducers.clone();
 			async move {

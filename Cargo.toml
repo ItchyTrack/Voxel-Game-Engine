@@ -63,12 +63,12 @@ voxel-content = { version = "0.1.0", path = "crates/engine/voxel-content" }
 basic-voxel = { version = "0.1.0", path = "crates/engine/basic-voxel" }
 voxel-engine = { version = "0.1.0", path = "crates/engine/voxel-engine" }
 bevy-trait-query = { git = "https://github.com/niknal357/bevy-trait-query", rev = "ce674cb52085dc169d06b1efadb02c6c3e92fcc0" }
-bile-data = { git = "https://github.com/ItchyTrack/Bile", rev = "52fb7a7" }
-bile-math = { git = "https://github.com/ItchyTrack/Bile", rev = "52fb7a7" }
-bile-components = { git = "https://github.com/ItchyTrack/Bile", rev = "52fb7a7" }
-bile-tiles = { git = "https://github.com/ItchyTrack/Bile", rev = "52fb7a7" }
-bile-scene = { git = "https://github.com/ItchyTrack/Bile", rev = "52fb7a7" }
-bile-region-loader = { git = "https://github.com/ItchyTrack/Bile", rev = "52fb7a7" }
+bile-data = { git = "https://github.com/ItchyTrack/Bile", rev = "897bc20" }
+bile-math = { git = "https://github.com/ItchyTrack/Bile", rev = "897bc20" }
+bile-components = { git = "https://github.com/ItchyTrack/Bile", rev = "897bc20" }
+bile-tiles = { git = "https://github.com/ItchyTrack/Bile", rev = "897bc20" }
+bile-scene = { git = "https://github.com/ItchyTrack/Bile", rev = "897bc20" }
+bile-region-loader = { git = "https://github.com/ItchyTrack/Bile", rev = "897bc20" }
 
 [workspace.lints.clippy]
 type_complexity = "allow"
