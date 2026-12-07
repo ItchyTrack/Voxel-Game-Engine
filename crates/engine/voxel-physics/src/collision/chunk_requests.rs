@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 
@@ -7,7 +5,7 @@ use bevy::ecs::component::ComponentIdFor;
 use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use bile_tiles::{TileClassReady, TileInstances, TileKey};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use voxel_data::aabb::{aabb_corners, aabb_of_transformed_aabb};
 use voxel_data::bvh::BVH;
 use tile_data::{CHUNK_SIZE, chunk_origin, chunk_region, chunks_in};
@@ -17,11 +15,11 @@ use crate::components::{IsStatic, RigidBody, VoxelCollider};
 
 #[derive(Component, Default)]
 pub struct PhysicsConsumer {
-	pending: HashSet<(Entity, TileKey)>,
+	pending: FxHashSet<(Entity, TileKey)>,
 }
 
 #[derive(Component, Default)]
-pub struct WantedChunks(HashSet<IVec3>);
+pub struct WantedChunks(FxHashSet<IVec3>);
 
 fn overlap(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
 	a.0.cmple(b.1).all() && b.0.cmple(a.1).all()
@@ -88,7 +86,7 @@ pub fn request_collision_chunks(
 	let body_bvh = BVH::new(body_aabb.iter().map(|(&body, &aabb)| (body, aabb)).collect());
 
 	// Pass 2: compute the wanted chunk set per grid under the policy above.
-	let mut desired: FxHashMap<Entity, HashSet<IVec3>> = FxHashMap::default();
+	let mut desired: FxHashMap<Entity, FxHashSet<IVec3>> = FxHashMap::default();
 	for req in &reqs {
 		let Ok((_, _, _, bounds, _, _)) = grids.get(req.entity) else { continue };
 		let want = desired.entry(req.entity).or_default();
