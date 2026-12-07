@@ -1,5 +1,7 @@
 use std::{cmp::Ordering, collections::BinaryHeap, fmt::Debug};
 
+use smallvec::SmallVec;
+
 use bevy::math::Vec3;
 use bevy::transform::components::Transform;
 use tracy_client::span;
@@ -11,10 +13,11 @@ impl<Index: Copy + Debug + PartialEq> BVH<Index> {
 		aabb_a.0.cmple(aabb_b.1).all() && aabb_a.1.cmpge(aabb_b.0).all()
 	}
 
-	pub fn collisions(&self, bounds: &(Vec3, Vec3)) -> Vec<Index> {
+	pub fn collisions(&self, bounds: &(Vec3, Vec3)) -> impl IntoIterator<Item = Index> {
 		let _zone = span!("BVH get collisions");
-		let mut out: Vec<Index> = vec![];
-		let mut stack = vec![0u16];
+		let mut out = SmallVec::<[Index; 8]>::default();
+		let mut stack = SmallVec::<[u16; 16]>::default();
+		stack.push(0);
 
 		while let Some(node_index) = stack.pop() {
 			let node = &self.nodes[node_index as usize];

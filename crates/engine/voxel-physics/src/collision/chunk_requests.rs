@@ -6,6 +6,7 @@ use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use bile_tiles::{TileClassReady, TileInstances, TileKey};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use voxel_data::aabb::{aabb_corners, aabb_of_transformed_aabb};
 use voxel_data::bvh::BVH;
 use tile_data::{CHUNK_SIZE, chunk_origin, chunk_region, chunks_in};
@@ -54,7 +55,7 @@ pub fn request_collision_chunks(
 	let Ok(mut consumer) = consumers.single_mut() else { return };
 
 	// Pass 1: accumulate each body's world AABB from its grids' cached extents.
-	let mut reqs: Vec<GridReq> = Vec::new();
+	let mut reqs = SmallVec::<[GridReq; 8]>::new();
 	let mut body_aabb: FxHashMap<Entity, (Vec3, Vec3)> = FxHashMap::default();
 	for (entity, child_of, local_tf, bounds, _, _) in grids.iter() {
 		let body = child_of.parent();
@@ -96,7 +97,7 @@ pub fn request_collision_chunks(
 		}
 
 		let mine = body_aabb[&req.body];
-		let partners: Vec<(Vec3, Vec3)> = body_bvh
+		let partners: SmallVec<[(Vec3, Vec3); 16]> = body_bvh
 			.collisions(&mine)
 			.into_iter()
 			.filter(|body| *body != req.body)
