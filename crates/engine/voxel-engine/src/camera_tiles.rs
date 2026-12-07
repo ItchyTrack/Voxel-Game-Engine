@@ -35,9 +35,10 @@ fn camera_bands(center: IVec3, class: ComponentId, settings: &CameraTileSettings
 	let to_region = |(min, max): (IVec3, IVec3)| Region::from_min_end(chunk_origin(min), chunk_origin(max)).unwrap();
 	let radius = settings.near_radius_chunks as i32;
 	let near = align_bounds(center - radius, center + radius + 1, 2);
-	let mut bands = vec![LodBand { class, lod: 0, outer: to_region(near), inner: None }];
 	let mut previous = near;
-	for lod in 1..=settings.max_lod {
+	let mut bands = Vec::with_capacity(settings.max_lod as usize + 1);
+	bands.push(LodBand { class, lod: 0, outer: to_region(near), inner: None });
+	for lod in 1..settings.max_lod {
 		let expand = IVec3::splat((1 << lod) * settings.rings_per_lod as i32);
 		let mut outer = (previous.0 - expand, previous.1 + expand);
 		if lod < settings.max_lod {
