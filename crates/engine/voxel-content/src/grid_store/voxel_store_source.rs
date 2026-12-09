@@ -15,7 +15,7 @@ use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tile_data::{VoxelRegionResult, chunk_aligned, chunk_origin, chunk_region, chunks_in};
+use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region, chunks_in};
 use voxel_data::{grid::GridId, voxels::{VoxelTypeInfo, Voxels}};
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassReaders};
 use voxel_sources::{

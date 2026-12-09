@@ -1,7 +1,5 @@
 use bevy::prelude::*;
 
-use super::config::TERRAIN_HEIGHT;
-
 #[derive(Clone, Copy)]
 pub(super) struct TerrainSample {
 	pub(super) height: f32,
