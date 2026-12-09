@@ -15,9 +15,9 @@ use bile_data::{
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
-use tile_data::{chunk_origin, chunk_region};
+use tile_data::{chunk_origin, chunk_region, chunks_in};
 use voxel_data::{grid::GridId, voxels::Voxels};
-use voxel_sources::{ChunkData, GivenChunks, VoxelData, VoxelPresence, VoxelRequest, chunk_ownership_tick};
+use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, chunk_ownership_tick};
 use voxel_tasks::CancellationToken;
 
 use super::presence::{ClientPresenceEvent, ClientPresenceRegistry};
@@ -55,7 +55,7 @@ struct ClientChunkStream {
 
 #[derive(Component)]
 pub(super) struct ClientChunkSourceNode {
-	given_chunks: GivenChunks,
+	given_chunks: FxHashMap<GridId, FxHashSet<IVec3>>,
 	state: Arc<ClientChunkSourceState>,
 	streams: FxHashMap<StreamId, ClientVoxelStream>,
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
@@ -72,7 +72,7 @@ pub(super) struct ClientChunkSourceNode {
 impl ClientChunkSourceNode {
 	pub(super) fn new(source: &ClientChunkSource) -> Self {
 		Self {
-			given_chunks: GivenChunks::default(),
+			given_chunks: FxHashMap::default(),
 			state: source.state.clone(),
 			streams: FxHashMap::default(),
 			by_params: FxHashMap::default(),
@@ -132,7 +132,10 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 		self.by_params.entry(params).or_default().insert(stream_id);
 		self.requests.entry(params.grid).or_default().insert(params);
 
-		let owned_chunks: HashSet<_> = self.given_chunks.owned_in(params.grid, params.area).collect();
+		let given = self.given_chunks.get(&params.grid);
+		let owned_chunks: HashSet<_> = chunks_in(params.area)
+			.filter(|chunk| given.is_none_or(|chunks| !chunks.contains(chunk)))
+			.collect();
 		if owned_chunks.is_empty() {
 			self.streams.insert(stream_id, ClientVoxelStream {
 				request: params,
@@ -170,7 +173,7 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
 		let (grid, chunk) = request.params;
-		(self.serves(grid) && self.given_chunks.is_owned(grid, chunk)).then_some(1.0)
+		(self.serves(grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
 	}
 
 	fn request(&mut self, request: Request<ChunkData>) {
@@ -214,7 +217,7 @@ impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 
 impl OwnershipFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		if self.given_chunks.give(grid, chunk) {
+		if self.given_chunks.entry(grid).or_default().insert(chunk) {
 			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
 		}
 	}

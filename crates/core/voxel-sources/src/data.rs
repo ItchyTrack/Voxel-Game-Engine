@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
-use bevy::math::IVec3;
-use bile_data::DataType;
+use bevy::prelude::*;
+use bile_data::{
+	DataType, StateTick,
+	dyn_system_params::DynParam,
+	simple::ownership::api::{DynOwnershipFulfillerParams, OwnershipFulfillerParams},
+};
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndexKey;
 use tile_data::VoxelRegionResult;
@@ -41,6 +45,17 @@ impl DataType for ChunkData {
 	type Params = (GridId, IVec3);
 	type Data = Option<Arc<Voxels>>;
 	type Diff = VoxelEdit;
+}
+
+/// Queries [`StateTick`] for [`OwnershipFulfillerAPI::lose_ownership`] implementations of [`ChunkData`].
+pub struct ChunkStateTick;
+
+impl DynParam<OwnershipFulfillerParams<ChunkData>> for ChunkStateTick {
+	type Param = Res<'static, StateTick>;
+}
+
+pub fn chunk_ownership_tick(ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>) -> u64 {
+	ownership_params.get::<ChunkStateTick>().current_tick()
 }
 
 /// The regions where a grid has voxels, gathered from every source of the grid. An edit's diff is the region it

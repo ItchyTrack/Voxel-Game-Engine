@@ -25,10 +25,10 @@ use voxel_data::{
 	voxels::{VoxelType, Voxels},
 };
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
-use voxel_sources::{ChunkData, GivenChunks, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
+use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use voxel_trees::grid_tree::NonZeroRegion;
-use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
+use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region, chunks_in};
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +75,7 @@ struct VoxStream {
 /// Serves the voxels of `.vox` files to the grids with a [`VoxFileGrid`] of the same voxel type.
 #[derive(Component)]
 pub struct VoxFileSource<T: VoxMaterialVoxel> {
-	given_chunks: GivenChunks,
+	given_chunks: FxHashMap<GridId, FxHashSet<IVec3>>,
 	next_chunk_request_id: u64,
 	chunk_requests: FxHashMap<(GridId, IVec3), VoxChunkRequest>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
@@ -165,7 +165,7 @@ impl<T: VoxMaterialVoxel> VoxFileSource<T> {
 	pub fn new() -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
 		Self {
-			given_chunks: GivenChunks::default(),
+			given_chunks: FxHashMap::default(),
 			next_chunk_request_id: 0,
 			chunk_requests: FxHashMap::default(),
 			immediate_chunk_passes: Vec::new(),
@@ -402,7 +402,10 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<
 		self.requests.entry(params.grid).or_default().insert(params);
 
 		let guard = VoxFinishGuard { stream_id, sender: self.sender.clone() };
-		let owned_chunks: Vec<_> = self.given_chunks.owned_in(params.grid, params.area).collect();
+		let given = self.given_chunks.get(&params.grid);
+		let owned_chunks: Vec<_> = chunks_in(params.area)
+			.filter(|chunk| given.is_none_or(|chunks| !chunks.contains(chunk)))
+			.collect();
 		if owned_chunks.is_empty() { return; }
 		let source = self.inner.clone();
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
@@ -434,7 +437,7 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<
 impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
 	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
 		let (grid, chunk) = request.params;
-		(self.inner.bindings.read().unwrap().contains_key(&grid) && self.given_chunks.is_owned(grid, chunk)).then_some(1.0)
+		(self.inner.bindings.read().unwrap().contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
 	}
 
 	fn request(&mut self, request: Request<ChunkData>) {
@@ -483,7 +486,7 @@ impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
 
 impl<T: VoxMaterialVoxel> OwnershipFulfillerAPI<ChunkData> for VoxFileSource<T> {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		if self.given_chunks.give(grid, chunk) {
+		if self.given_chunks.entry(grid).or_default().insert(chunk) {
 			self.pending_mass_transfers.insert((grid, chunk));
 			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
 		}
@@ -521,7 +524,7 @@ fn sync_vox_bindings<T: VoxMaterialVoxel>(
 		node.inner.bindings.write().unwrap().remove(&grid);
 		node.masses.remove(&grid);
 		node.given_away_mass.remove(&grid);
-		node.given_chunks.remove_grid(grid);
+		node.given_chunks.remove(&grid);
 		node.pending_mass_transfers.retain(|&(pending_grid, _)| pending_grid != grid);
 	}
 	for (grid, binding) in &bound {

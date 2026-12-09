@@ -18,9 +18,9 @@ use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_origin, chunk_region};
+use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_origin, chunk_region, chunks_in};
 use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
-use voxel_sources::{ChunkData, GivenChunks, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
+use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use voxel_trees::sdf::Sdf;
 
@@ -87,7 +87,7 @@ struct SdfStream {
 #[derive(Component)]
 pub struct SdfSource {
 	bindings: FxHashMap<GridId, SdfGrid>,
-	given_chunks: GivenChunks,
+	given_chunks: FxHashMap<GridId, FxHashSet<IVec3>>,
 	next_chunk_request_id: u64,
 	chunk_requests: FxHashMap<(GridId, IVec3), SdfChunkRequest>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
@@ -139,7 +139,7 @@ impl SdfSource {
 		let (sender, receiver) = crossbeam_channel::unbounded();
 		Self {
 			bindings: FxHashMap::default(),
-			given_chunks: GivenChunks::default(),
+			given_chunks: FxHashMap::default(),
 			next_chunk_request_id: 0,
 			chunk_requests: FxHashMap::default(),
 			immediate_chunk_passes: Vec::new(),
@@ -239,8 +239,9 @@ impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
 		self.by_params.entry(params).or_default().insert(stream_id);
 		self.requests.entry(params.grid).or_default().insert(params);
 
-		let owned_chunks: Vec<_> = self.given_chunks
-			.owned_in(params.grid, params.area)
+		let given = self.given_chunks.get(&params.grid);
+		let owned_chunks: Vec<_> = chunks_in(params.area)
+			.filter(|chunk| given.is_none_or(|chunks| !chunks.contains(chunk)))
 			.filter(|&chunk| Self::might_intersect_region(&binding, chunk_region(chunk)))
 			.collect();
 		if owned_chunks.is_empty() { return; }
@@ -287,7 +288,7 @@ impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
 impl SimpleFulfillerAPI<ChunkData> for SdfSource {
 	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
 		let (grid, chunk) = request.params;
-		(self.bindings.contains_key(&grid) && self.given_chunks.is_owned(grid, chunk)).then_some(1.0)
+		(self.bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
 	}
 
 	fn request(&mut self, request: Request<ChunkData>) {
@@ -335,7 +336,7 @@ impl SimpleFulfillerAPI<ChunkData> for SdfSource {
 
 impl OwnershipFulfillerAPI<ChunkData> for SdfSource {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		if self.given_chunks.give(grid, chunk) {
+		if self.given_chunks.entry(grid).or_default().insert(chunk) {
 			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
 		}
 	}
@@ -360,7 +361,7 @@ fn sync_sdf_bindings(
 ) {
 	for grid in unbound.read() {
 		node.bindings.remove(&grid);
-		node.given_chunks.remove_grid(grid);
+		node.given_chunks.remove(&grid);
 	}
 	for (grid, binding) in &bound {
 		node.bindings.insert(grid, binding.clone());

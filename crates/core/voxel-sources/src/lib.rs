@@ -1,4 +1,3 @@
-mod chunks;
 mod data;
 pub mod edit;
 mod gatherer;
@@ -15,8 +14,7 @@ use bile_data::{
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, TileDataPlugin};
 
 pub use crate::{
-	chunks::{ChunkStateTick, GivenChunks, chunk_ownership_tick},
-	data::{ChunkData, VoxelData, VoxelPresence, VoxelRegion, VoxelRequest},
+	data::{ChunkData, ChunkStateTick, VoxelData, VoxelPresence, VoxelRegion, VoxelRequest, chunk_ownership_tick},
 	gatherer::{Gathered, StreamGatherer},
 	presence::{ChunkPresenceNode, bounds_of_chunks},
 };

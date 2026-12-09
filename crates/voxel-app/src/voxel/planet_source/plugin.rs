@@ -20,13 +20,13 @@ use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tile_data::{VoxelRegionResult, chunk_region};
+use tile_data::{VoxelRegionResult, chunk_region, chunks_in};
 use voxel_data::voxels::{VoxelType, Voxels};
 use voxel_data::grid::{Grid, GridId};
 use voxel_physics::{components::VoxelCollider, IsStatic, RigidBody};
 use voxel_lightyear::ReplicateVoxels;
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin};
-use voxel_sources::{ChunkData, GivenChunks, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, bounds_of_chunks, chunk_ownership_tick, edit::GridEditIdManager};
+use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, bounds_of_chunks, chunk_ownership_tick, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 
 use super::generation::{build_planet_region, planet_chunk_mass_properties, planet_lod_voxel, planet_mass_properties, planet_voxel};
@@ -99,7 +99,7 @@ struct PlanetStream {
 
 #[derive(Component)]
 struct ProceduralPlanetSource {
-	given_chunks: GivenChunks,
+	given_chunks: FxHashMap<GridId, FxHashSet<IVec3>>,
 	next_chunk_request_id: u64,
 	chunk_requests: FxHashMap<(GridId, IVec3), PlanetChunkRequest>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
@@ -121,7 +121,7 @@ impl ProceduralPlanetSource {
 	fn new(grids: Arc<OnceLock<HashMap<GridId, usize>>>) -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
 		Self {
-			given_chunks: GivenChunks::default(),
+			given_chunks: FxHashMap::default(),
 			next_chunk_request_id: 0,
 			chunk_requests: FxHashMap::default(),
 			immediate_chunk_passes: Vec::new(),
@@ -200,8 +200,9 @@ impl gather::ProducingNodeAPI<VoxelData> for ProceduralPlanetSource {
 		self.requests.entry(params.grid).or_default().insert(params);
 
 		let guard = PlanetFinishGuard { stream_id, sender: self.sender.clone() };
-		let owned_chunks: Vec<_> = self.given_chunks.owned_in(params.grid, params.area)
-			.filter(|&chunk| tile_has_chunk(tile, chunk))
+		let given = self.given_chunks.get(&params.grid);
+		let owned_chunks: Vec<_> = chunks_in(params.area)
+			.filter(|&chunk| given.is_none_or(|chunks| !chunks.contains(&chunk)) && tile_has_chunk(tile, chunk))
 			.collect();
 		if owned_chunks.is_empty() { return; }
 		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
@@ -240,7 +241,7 @@ impl gather::ProducingNodeAPI<VoxelData> for ProceduralPlanetSource {
 impl SimpleFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
 		let (grid, chunk) = request.params;
-		(self.serves(grid) && self.given_chunks.is_owned(grid, chunk)).then_some(1.0)
+		(self.serves(grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
 	}
 
 	fn request(&mut self, request: Request<ChunkData>) {
@@ -292,7 +293,7 @@ impl SimpleFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 
 impl OwnershipFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		if self.serves(grid) && self.given_chunks.give(grid, chunk) {
+		if self.serves(grid) && self.given_chunks.entry(grid).or_default().insert(chunk) {
 			self.pending_mass_transfers.insert((grid, chunk));
 			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
 		}

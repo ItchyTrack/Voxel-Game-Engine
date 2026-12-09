@@ -26,9 +26,9 @@ use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use voxel_physics::{IsStatic, RigidBody, components::VoxelCollider};
 use voxel_lightyear::ReplicateVoxels;
-use voxel_sources::{ChunkData, GivenChunks, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
+use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
-use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
+use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region, chunks_in};
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
 
 const WOOD_COLORS: [[u8; 4]; 3] = [[103, 67, 38, 255], [119, 78, 43, 255], [132, 88, 48, 255]];
@@ -148,7 +148,7 @@ struct TreeStream {
 
 #[derive(Component)]
 struct TreeSource {
-	given_chunks: GivenChunks,
+	given_chunks: FxHashSet<IVec3>,
 	grid: Arc<OnceLock<GridId>>,
 	bounds: NonZeroRegion,
 	chunks: Arc<HashMap<IVec3, Voxels>>,
@@ -176,7 +176,7 @@ impl TreeSource {
 	) -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
 		Self {
-			given_chunks: GivenChunks::default(),
+			given_chunks: FxHashSet::default(),
 			grid,
 			bounds,
 			chunks,
@@ -243,9 +243,8 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 		self.requests.insert(params);
 
 		let guard = TreeFinishGuard { stream_id, sender: self.sender.clone() };
-		let owned_chunks: Vec<_> = self.given_chunks
-			.owned_in(params.grid, params.area)
-			.filter(|chunk| self.bounds.contains(chunk_origin(*chunk)))
+		let owned_chunks: Vec<_> = chunks_in(params.area)
+			.filter(|chunk| !self.given_chunks.contains(chunk) && self.bounds.contains(chunk_origin(*chunk)))
 			.collect();
 		if owned_chunks.is_empty() { return; }
 		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
@@ -301,7 +300,7 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 impl SimpleFulfillerAPI<ChunkData> for TreeSource {
 	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
 		let (grid, chunk) = request.params;
-		(self.is_mine(grid) && self.given_chunks.is_owned(grid, chunk)).then_some(1.0)
+		(self.is_mine(grid) && !self.given_chunks.contains(&chunk)).then_some(1.0)
 	}
 
 	fn request(&mut self, request: Request<ChunkData>) {
@@ -319,7 +318,7 @@ impl SimpleFulfillerAPI<ChunkData> for TreeSource {
 
 impl OwnershipFulfillerAPI<ChunkData> for TreeSource {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		if self.is_mine(grid) && self.given_chunks.give(grid, chunk) {
+		if self.is_mine(grid) && self.given_chunks.insert(chunk) {
 			self.pending_mass_transfers.insert((grid, chunk));
 			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
 		}
