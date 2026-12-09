@@ -238,7 +238,7 @@ pub(super) fn planet_mass_properties(tile: &PlanetTile) -> MassProperties {
 	total
 }
 
-fn planet_chunk_mass_properties(tile: &PlanetTile, chunk: IVec3) -> MassProperties {
+pub(super) fn planet_chunk_mass_properties(tile: &PlanetTile, chunk: IVec3) -> MassProperties {
 	let origin = chunk_origin(chunk);
 	let mut properties = MassProperties::ZERO;
 

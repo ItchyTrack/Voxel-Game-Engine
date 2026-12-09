@@ -8,6 +8,11 @@ use basic_voxel::{BasicVoxel, LodVoxel, downsample_region};
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DirtyState, Request,
 	cancel_range::in_cancel_range,
+	simple::{
+		self,
+		api::SimpleFulfillerAPI,
+		ownership::{api::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI}, storage::BileRegisterOwnershipFulfiller},
+	},
 	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
 };
 use bile_tiles::TileIndex;
@@ -21,10 +26,10 @@ use bile_math::NonZeroRegion;
 use bile_scene::NodeBounds;
 use voxel_physics::{IsStatic, RigidBody, components::VoxelCollider};
 use voxel_lightyear::ReplicateVoxels;
-use voxel_sources::{SourceId, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSourceChanged, VoxelSourcesPlugin, edit::GridEditIdManager};
+use voxel_sources::{ChunkData, GivenChunks, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
-use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin};
-use voxel_mass::{ChunkMassTransferred, GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
+use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
+use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
 
 const WOOD_COLORS: [[u8; 4]; 3] = [[103, 67, 38, 255], [119, 78, 43, 255], [132, 88, 48, 255]];
 const LEAF_COLORS: [[u8; 4]; 4] = [[42, 112, 48, 255], [52, 132, 55, 255], [65, 148, 61, 255], [79, 158, 68, 255]];
@@ -93,15 +98,14 @@ impl Plugin for TreeSourcePlugin {
 			mass_properties_of_voxels(mass_readers, voxels, chunk_origin(**chunk)).unwrap_or(MassProperties::ZERO)
 		}).collect();
 		let mass = MassProperties::sum(chunk_masses);
-		let ownership = app.world().resource::<VoxelOwnership>().clone();
-		let id = ownership.register_source();
 		app.world_mut().spawn((
 			Name::new("TreeSource"),
-			TreeSource::new(id, ownership, grid.clone(), bounds, chunks, mass),
+			TreeSource::new(grid.clone(), bounds, chunks, mass),
 		));
 		app.register_producer_gather::<VoxelData, TreeSource>()
 			.register_producer_gather::<VoxelPresence, TreeSource>()
 			.register_producer_gather::<GridMassParts, TreeSource>()
+			.register_ownership_fulfiller::<ChunkData, TreeSource>()
 			.insert_resource(TreeGrid { grid, bounds, position: self.position })
 			.add_systems(Startup, spawn_tree)
 			.add_systems(BileDataSchedule, (
@@ -144,8 +148,7 @@ struct TreeStream {
 
 #[derive(Component)]
 struct TreeSource {
-	id: SourceId,
-	ownership: VoxelOwnership,
+	given_chunks: GivenChunks,
 	grid: Arc<OnceLock<GridId>>,
 	bounds: NonZeroRegion,
 	chunks: Arc<HashMap<IVec3, Voxels>>,
@@ -155,6 +158,10 @@ struct TreeSource {
 	streams: FxHashMap<StreamId, TreeStream>,
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	requests: TileIndex<VoxelRequest>,
+	immediate_finishes: Vec<(StreamId, VoxelRequest)>,
+	immediate_chunk_passes: Vec<((GridId, IVec3), DirtyState, Option<Arc<Voxels>>)>,
+	pending_mass_transfers: FxHashSet<(GridId, IVec3)>,
+	pending_mass_removals: Vec<(GridId, MassProperties)>,
 	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
 	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
 	given_away_mass: MassProperties,
@@ -162,8 +169,6 @@ struct TreeSource {
 
 impl TreeSource {
 	fn new(
-		id: SourceId,
-		ownership: VoxelOwnership,
 		grid: Arc<OnceLock<GridId>>,
 		bounds: NonZeroRegion,
 		chunks: Arc<HashMap<IVec3, Voxels>>,
@@ -171,8 +176,7 @@ impl TreeSource {
 	) -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
 		Self {
-			id,
-			ownership,
+			given_chunks: GivenChunks::default(),
 			grid,
 			bounds,
 			chunks,
@@ -182,6 +186,10 @@ impl TreeSource {
 			streams: FxHashMap::default(),
 			by_params: FxHashMap::default(),
 			requests: TileIndex::default(),
+			immediate_finishes: Vec::new(),
+			immediate_chunk_passes: Vec::new(),
+			pending_mass_transfers: FxHashSet::default(),
+			pending_mass_removals: Vec::new(),
 			pending_presence: Vec::new(),
 			pending_mass: Vec::new(),
 			given_away_mass: MassProperties::ZERO,
@@ -190,23 +198,17 @@ impl TreeSource {
 
 	fn is_mine(&self, grid: GridId) -> bool { self.grid.get() == Some(&grid) }
 
-	fn dirty_region(&mut self, grid: GridId, region: NonZeroRegion, tick: u64, voxels: &mut gather::DataDirtier<VoxelData>) {
+	fn mark_in_flight_dirty(&mut self, grid: GridId, region: NonZeroRegion, tick: u64) {
 		if !self.is_mine(grid) { return; }
 		let mut overlapping = Vec::new();
 		self.requests.for_each_overlapping(region, |request| overlapping.push(request));
 		for request in overlapping {
-			let mut dirtied_finished = false;
 			for stream_id in self.by_params.get(&request).into_iter().flatten() {
-				if let Some(stream) = self.streams.get_mut(stream_id) {
-					if stream.finished {
-						dirtied_finished = true;
-					} else {
-						stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
-					}
+				if let Some(stream) = self.streams.get_mut(stream_id)
+					&& !stream.finished
+				{
+					stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
 				}
-			}
-			if dirtied_finished {
-				voxels.mark_dirty(&request, tick, None);
 			}
 		}
 	}
@@ -223,12 +225,12 @@ impl TreeSource {
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
-	fn cost(&self, request: &Request<VoxelData>) -> Option<f32> {
-		self.is_mine(request.params.grid).then_some(1.0)
-	}
-
 	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
 		let params = request.params;
+		if !self.is_mine(params.grid) {
+			self.immediate_finishes.push((stream_id, params));
+			return;
+		}
 		let cancellation = CancellationToken::new();
 		self.streams.insert(stream_id, TreeStream {
 			request: params,
@@ -241,8 +243,10 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 		self.requests.insert(params);
 
 		let guard = TreeFinishGuard { stream_id, sender: self.sender.clone() };
-		let mut owned_chunks = self.ownership.owned_chunks(self.id, true, params.grid, params.area);
-		owned_chunks.retain(|&chunk| self.bounds.contains(chunk_origin(chunk)));
+		let owned_chunks: Vec<_> = self.given_chunks
+			.owned_in(params.grid, params.area)
+			.filter(|chunk| self.bounds.contains(chunk_origin(*chunk)))
+			.collect();
 		if owned_chunks.is_empty() { return; }
 		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
 
@@ -294,11 +298,37 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 	}
 }
 
-impl gather::ProducingNodeAPI<VoxelPresence> for TreeSource {
-	fn cost(&self, request: &Request<VoxelPresence>) -> Option<f32> {
-		self.is_mine(request.params).then_some(1.0)
+impl SimpleFulfillerAPI<ChunkData> for TreeSource {
+	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
+		let (grid, chunk) = request.params;
+		(self.is_mine(grid) && self.given_chunks.is_owned(grid, chunk)).then_some(1.0)
 	}
 
+	fn request(&mut self, request: Request<ChunkData>) {
+		let (grid, chunk) = request.params;
+		let voxels = self.is_mine(grid)
+			.then(|| self.chunks.get(&chunk).cloned().map(Arc::new))
+			.flatten();
+		self.immediate_chunk_passes.push(((grid, chunk), DirtyState::UpToDate, voxels));
+	}
+
+	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {
+		self.immediate_chunk_passes.retain(|(pending, dirty_state, _)| *pending != *params || !in_cancel_range(*dirty_state, latest, oldest));
+	}
+}
+
+impl OwnershipFulfillerAPI<ChunkData> for TreeSource {
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
+		if self.is_mine(grid) && self.given_chunks.give(grid, chunk) {
+			self.pending_mass_transfers.insert((grid, chunk));
+			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
+		}
+	}
+
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
+}
+
+impl gather::ProducingNodeAPI<VoxelPresence> for TreeSource {
 	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
 		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
 	}
@@ -309,10 +339,6 @@ impl gather::ProducingNodeAPI<VoxelPresence> for TreeSource {
 }
 
 impl gather::ProducingNodeAPI<GridMassParts> for TreeSource {
-	fn cost(&self, request: &Request<GridMassParts>) -> Option<f32> {
-		self.is_mine(request.params).then_some(1.0)
-	}
-
 	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
 		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
 	}
@@ -323,31 +349,22 @@ impl gather::ProducingNodeAPI<GridMassParts> for TreeSource {
 }
 
 fn dirty_tree_source(
-	node: Single<&mut TreeSource>,
-	mut changes: MessageReader<VoxelSourceChanged>,
-	mut voxels: gather::DataDirtier<VoxelData>,
-	mut transferred: MessageReader<ChunkMassTransferred>,
+	mut node: Single<&mut TreeSource>,
 	mut mass: gather::DataDirtier<GridMassParts>,
 ) {
-	let mut node = node.into_inner();
 	let node = &mut *node;
-	let tick = voxels.current_tick();
-	for change in changes.read() {
-		if change.source.is_none_or(|source| source == node.id) {
-			node.dirty_region(change.grid, change.region, tick, &mut voxels);
-		}
-	}
 	let mass_tick = mass.current_tick();
-	for transferred in transferred.read() {
-		if !node.is_mine(transferred.grid) { continue; }
-		node.given_away_mass = node.given_away_mass.add(transferred.mass);
-		mass.mark_dirty(&transferred.grid, mass_tick, Some(&MassDelta { removed: transferred.mass, ..default() }));
+	for (grid, removed) in std::mem::take(&mut node.pending_mass_removals) {
+		if !node.is_mine(grid) { continue; }
+		mass.mark_dirty(&grid, mass_tick, Some(&MassDelta { removed, ..default() }));
 	}
 }
 
 fn pass_tree_data(
 	node: Single<(Entity, &mut TreeSource)>,
+	readers: Res<VoxelMassReaders>,
 	mut voxels: gather::DataPasser<VoxelData>,
+	mut chunks: simple::api::DataPasser<ChunkData>,
 	mut presence: gather::DataPasser<VoxelPresence>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
@@ -365,6 +382,19 @@ fn pass_tree_data(
 			mass.push(entity, stream_id, &grid, DirtyState::UpToDate, MassPart { properties, error: MassError::ZERO });
 		}
 		mass.finish(entity, stream_id, &grid);
+	}
+	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
+		voxels.finish(entity, stream_id, &params);
+	}
+	for (params, dirty_state, data) in std::mem::take(&mut node.immediate_chunk_passes) {
+		if node.pending_mass_transfers.remove(&params)
+			&& let Some(voxels) = &data
+		{
+			let removed = mass_properties_of_voxels(&readers, voxels, chunk_origin(params.1)).unwrap_or(MassProperties::ZERO);
+			node.given_away_mass = node.given_away_mass.add(removed);
+			node.pending_mass_removals.push((params.0, removed));
+		}
+		chunks.pass_data(entity, &params, dirty_state, data);
 	}
 	for message in node.receiver.try_iter() {
 		match message {

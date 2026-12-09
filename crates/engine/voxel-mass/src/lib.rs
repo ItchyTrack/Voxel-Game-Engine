@@ -9,7 +9,7 @@ mod voxel;
 
 pub use components::{BodyMassInitialized, CenterOfMass, Mass, RotationalInertia, VoxelMass};
 pub use edit::{GridEditMassAppExt, GridEditMassReaders, MassRange, edit_reservation_error};
-pub use grid::{ChunkMassTransferred, GridMass, GridMassNode, GridMassParts, GridMassProperties, MassDelta, MassPart};
+pub use grid::{GridMass, GridMassNode, GridMassParts, GridMassProperties, MassDelta, MassPart};
 pub use inertia_tensor::InertiaTensor;
 pub use marker::MarkerGridType;
 pub use properties::{BodyMassError, MassError, MassProperties};
@@ -59,7 +59,6 @@ impl Plugin for VoxelMassPlugin {
 			.register_required_components::<Body, BodyMassInitialized>()
 			.init_resource::<VoxelMassReaders>()
 			.init_resource::<GridEditMassReaders>()
-			.add_message::<ChunkMassTransferred>()
 			.add_streaming_storage::<GridMassParts>()
 			.add_component_data::<GridMass>()
 			.register_component_as::<dyn FulfillerAPI<GridMass>, GridMassNode>()

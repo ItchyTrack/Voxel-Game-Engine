@@ -4,28 +4,32 @@ use bevy::prelude::*;
 use bile_data::{
 	DirtyState, Request,
 	cancel_range::in_cancel_range,
-	streaming::api::{Requester, SimpleRequesterAPI, StreamId},
-	streaming::gather,
+	simple::{
+		self,
+		api::SimpleFulfillerAPI,
+		ownership::api::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI},
+	},
+	streaming::{api::StreamId, gather},
 };
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region, chunks_in};
+use tile_data::{VoxelRegionResult, chunk_aligned, chunk_origin, chunk_region, chunks_in};
 use voxel_data::{grid::GridId, voxels::{VoxelTypeInfo, Voxels}};
-use voxel_mass::{ChunkMassTransferred, GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassReaders};
+use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassReaders};
 use voxel_sources::{
-	Gathered, SourceId, StreamGatherer, VoxelData, VoxelOwnership, VoxelPresence,
-	VoxelRegion, VoxelRequest,
+	ChunkData, VoxelData, VoxelPresence, VoxelRequest, chunk_ownership_tick,
 	edit::{GridEdit, GridGeneration, VoxelEdit},
 };
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 
-use super::grid_store::{ChunkOwnership, GridStore, ServingRequest, chunk_mass};
+use super::grid_store::{ChunkOwnership, ChunkVersion, GridStore, ServingRequest, chunk_mass};
 
 pub(crate) enum StoreMessage {
 	Voxels(StreamId, VoxelRegionResult),
 	Finished(StreamId),
+	Chunk((GridId, IVec3), u64, Option<Arc<Voxels>>),
 }
 
 struct StoreFinishGuard {
@@ -47,25 +51,28 @@ struct StoreStream {
 	finished: bool,
 }
 
+struct ChunkRequestState {
+	id: u64,
+	allowed_ticks: Vec<DirtyState>,
+	cancellation: CancellationToken,
+	dirty_state: DirtyState,
+}
+
 struct Acquisition {
 	voxel_type: VoxelTypeInfo,
 	generation: GridGeneration,
 	queued_edits: Vec<(GridGeneration, Arc<dyn GridEdit>, MassError)>,
 }
 
-/// Keeps the edited chunks of every grid. It owns the chunks that were transferred to it, see [`VoxelOwnership`]. A
-/// chunk is transferred when it is first edited, the store then requests the chunk's voxels from the other sources and
-/// applies the edits to them.
+/// Keeps the edited chunks of every grid. It owns the chunks that were transferred to it. A chunk is transferred when
+/// it is first edited, with its previous owner's voxels delivered through [`ChunkData`].
 #[derive(Component)]
 pub struct VoxelStoreSource {
-	id: SourceId,
-	ownership: VoxelOwnership,
 	grids: FxHashMap<GridId, GridStore>,
 	acquisitions: FxHashMap<(GridId, IVec3), Acquisition>,
 	owned_mass: FxHashMap<GridId, MassProperties>,
 	mass_errors: FxHashMap<GridId, MassError>,
 	mass_deltas: Vec<(GridId, MassDelta)>,
-	transferred_mass: Vec<(GridId, MassProperties)>,
 	// The edits whose consumers were not dirtied yet
 	edits: Vec<(GridId, NonZeroRegion, VoxelEdit)>,
 	mass_readers: VoxelMassReaders,
@@ -75,22 +82,23 @@ pub struct VoxelStoreSource {
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
 	immediate_finishes: Vec<(StreamId, VoxelRequest)>,
+	next_chunk_request_id: u64,
+	chunk_requests: FxHashMap<(GridId, IVec3), ChunkRequestState>,
+	waiting_chunk_requests: FxHashMap<(GridId, IVec3), Vec<DirtyState>>,
+	immediate_chunk_passes: Vec<((GridId, IVec3), DirtyState, Option<Arc<Voxels>>)>,
 	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
 	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
 }
 
 impl VoxelStoreSource {
-	pub(crate) fn new(id: SourceId, ownership: VoxelOwnership, mass_readers: VoxelMassReaders) -> Self {
+	pub(crate) fn new(mass_readers: VoxelMassReaders) -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
 		Self {
-			id,
-			ownership,
 			grids: FxHashMap::default(),
 			acquisitions: FxHashMap::default(),
 			owned_mass: FxHashMap::default(),
 			mass_errors: FxHashMap::default(),
 			mass_deltas: Vec::new(),
-			transferred_mass: Vec::new(),
 			edits: Vec::new(),
 			mass_readers,
 			sender,
@@ -99,13 +107,13 @@ impl VoxelStoreSource {
 			by_params: FxHashMap::default(),
 			requests: FxHashMap::default(),
 			immediate_finishes: Vec::new(),
+			next_chunk_request_id: 0,
+			chunk_requests: FxHashMap::default(),
+			waiting_chunk_requests: FxHashMap::default(),
+			immediate_chunk_passes: Vec::new(),
 			pending_presence: Vec::new(),
 			pending_mass: Vec::new(),
 		}
-	}
-
-	pub(crate) fn id(&self) -> SourceId {
-		self.id
 	}
 
 	fn requests_overlapping(&self, grid: GridId, region: NonZeroRegion) -> Vec<VoxelRequest> {
@@ -133,7 +141,6 @@ impl VoxelStoreSource {
 
 	/// Stores chunks of a grid no other source has. The store owns them from now on.
 	pub fn insert_chunk_data(&mut self, grid: GridId, chunk_data: FxHashMap<IVec3, Voxels>) {
-		let id = self.id();
 		for (chunk, voxels) in chunk_data {
 			let store = self.grids.entry(grid).or_default();
 			let previous = store.get_chunk(chunk)
@@ -141,7 +148,6 @@ impl VoxelStoreSource {
 				.map_or(MassProperties::ZERO, |voxels| chunk_mass(&self.mass_readers, chunk, &voxels));
 			let exact = chunk_mass(&self.mass_readers, chunk, &voxels);
 			store.save_chunk(chunk, GridGeneration::default(), &voxels);
-			self.ownership.transfer(id, grid, chunk_region(chunk));
 			self.change_mass(grid, MassDelta { removed: previous, added: exact, ..default() });
 		}
 	}
@@ -162,9 +168,8 @@ impl VoxelStoreSource {
 		self.mass_deltas.push((grid, delta));
 	}
 
-	/// Takes the chunk from its owner. Its voxels are requested before, so the store gets them from the previous owner.
+	/// Takes the chunk from its owner. Its voxels are requested via [`ChunkData`] transfer before completing.
 	pub(crate) fn begin_acquisition(&mut self, grid: GridId, chunk: IVec3, voxel_type: VoxelTypeInfo, baseline_generation: GridGeneration) {
-		self.ownership.transfer(self.id(), grid, chunk_region(chunk));
 		self.grids.entry(grid).or_default().begin_acquiring(chunk);
 		self.acquisitions.insert((grid, chunk), Acquisition { voxel_type, generation: baseline_generation, queued_edits: Vec::new() });
 	}
@@ -199,33 +204,49 @@ impl VoxelStoreSource {
 		}
 	}
 
-	/// The consumers of the edited voxels get the edit as a diff.
+	/// The consumers of the edited voxels get the edit as a diff. Edits can grow the presence of the grid.
 	pub(crate) fn edited(&mut self, grid: GridId, edit: VoxelEdit) {
 		self.edits.push((grid, chunk_aligned(edit.edit().affected_region()), edit));
 	}
 
-	fn complete_acquisition(&mut self, grid: GridId, chunk: IVec3, parts: &[VoxelRegion]) {
+	fn dispatch_chunk(&mut self, grid: GridId, chunk: IVec3, version: Option<Arc<ChunkVersion>>, allowed_ticks: Vec<DirtyState>) {
+		let Some(version) = version else {
+			self.immediate_chunk_passes.push(((grid, chunk), DirtyState::UpToDate, None));
+			return;
+		};
+		let cancellation = CancellationToken::new();
+		let id = self.next_chunk_request_id;
+		self.next_chunk_request_id += 1;
+		self.chunk_requests.insert((grid, chunk), ChunkRequestState {
+			id,
+			allowed_ticks,
+			cancellation: cancellation.clone(),
+			dirty_state: DirtyState::UpToDate,
+		});
+		let sender = self.sender.clone();
+		AsyncPriorityTaskPool::get().spawn(1.0, async move {
+			if cancellation.is_cancelled() { return; }
+			let voxels = version.voxels().map(Arc::new);
+			if !cancellation.is_cancelled() {
+				let _ = sender.send(StoreMessage::Chunk((grid, chunk), id, voxels));
+			}
+		});
+	}
+
+	fn complete_acquisition(&mut self, grid: GridId, chunk: IVec3, baseline: Option<&Voxels>) {
 		let Some(acquisition) = self.acquisitions.remove(&(grid, chunk)) else { return };
-		let mut baseline: Option<Voxels> = None;
-		for part in parts {
-			if part.lod != 0 || !part.area.contains(chunk_origin(chunk)) { continue; }
-			let offset = part.area.min() - chunk_origin(chunk);
-			baseline.get_or_insert_with(|| Voxels::new_with_type(part.voxels.voxel_type_info())).merge_from(&part.voxels, offset);
-		}
-		let baseline_mass = baseline.as_ref().map_or(MassProperties::ZERO, |voxels| chunk_mass(&self.mass_readers, chunk, voxels));
+		let baseline_mass = baseline.map_or(MassProperties::ZERO, |voxels| chunk_mass(&self.mass_readers, chunk, voxels));
 		let mass_updates = self.grids.entry(grid).or_default().complete_acquisition(
 			chunk,
 			acquisition.generation,
-			baseline.as_ref(),
+			baseline,
 			acquisition.voxel_type,
 			&acquisition.queued_edits,
 			&self.mass_readers,
 		);
-		// The chunk's mass moves from the previous owner to the store, with the edits that waited for it
 		let edited_mass = mass_updates.last().map_or(baseline_mass, |&(_, after, _)| after);
 		let released = mass_updates.iter().fold(MassError::ZERO, |released, &(_, _, reserved)| released.add(reserved));
 		self.change_mass(grid, MassDelta { added: edited_mass, released, ..default() });
-		self.transferred_mass.push((grid, baseline_mass));
 
 		let mut ready = Vec::new();
 		for store in self.grids.values_mut() {
@@ -236,6 +257,10 @@ impl VoxelStoreSource {
 		}
 		for request in ready {
 			dispatch(request);
+		}
+		if let Some(allowed_ticks) = self.waiting_chunk_requests.remove(&(grid, chunk)) {
+			let version = self.grids.get(&grid).and_then(|store| store.get_chunk(chunk));
+			self.dispatch_chunk(grid, chunk, version, allowed_ticks);
 		}
 	}
 }
@@ -256,10 +281,6 @@ fn dispatch(request: ServingRequest) {
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for VoxelStoreSource {
-	fn cost(&self, request: &Request<VoxelData>) -> Option<f32> {
-		self.grids.contains_key(&request.params.grid).then_some(1.0)
-	}
-
 	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
 		let params = request.params;
 		self.by_params.entry(params).or_default().insert(stream_id);
@@ -319,11 +340,69 @@ impl gather::ProducingNodeAPI<VoxelData> for VoxelStoreSource {
 	}
 }
 
-impl gather::ProducingNodeAPI<VoxelPresence> for VoxelStoreSource {
-	fn cost(&self, request: &Request<VoxelPresence>) -> Option<f32> {
-		self.grids.contains_key(&request.params).then_some(1.0)
+impl SimpleFulfillerAPI<ChunkData> for VoxelStoreSource {
+	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
+		let (grid, chunk) = request.params;
+		(self.chunk_ownership(grid, chunk) != ChunkOwnership::Unowned).then_some(1.0)
 	}
 
+	fn request(&mut self, request: Request<ChunkData>) {
+		let (grid, chunk) = request.params;
+		match self.chunk_ownership(grid, chunk) {
+			ChunkOwnership::Unowned => self.immediate_chunk_passes.push(((grid, chunk), DirtyState::UpToDate, None)),
+			ChunkOwnership::Acquiring => {
+				self.waiting_chunk_requests.entry((grid, chunk)).or_default().push(request.allowed_tick);
+			}
+			ChunkOwnership::Owned => {
+				let version = self.grids.get(&grid).and_then(|store| store.get_chunk(chunk));
+				if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
+					in_flight.allowed_ticks.push(request.allowed_tick);
+				} else {
+					self.dispatch_chunk(grid, chunk, version, vec![request.allowed_tick]);
+				}
+			}
+		}
+	}
+
+	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {
+		if let Some(waiting) = self.waiting_chunk_requests.get_mut(params) {
+			waiting.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+			if waiting.is_empty() { self.waiting_chunk_requests.remove(params); }
+		}
+		if let Some(in_flight) = self.chunk_requests.get_mut(params) {
+			in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+			if in_flight.allowed_ticks.is_empty() {
+				in_flight.cancellation.cancel();
+				self.chunk_requests.remove(params);
+			}
+		}
+	}
+}
+
+impl OwnershipFulfillerAPI<ChunkData> for VoxelStoreSource {
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
+		let Some(store) = self.grids.get_mut(&grid) else { return };
+		let Some(removed_mass) = store.lose_chunk(chunk, &self.mass_readers) else { return };
+		self.acquisitions.remove(&(grid, chunk));
+		self.change_mass(grid, MassDelta { removed: removed_mass, ..default() });
+		let tick = chunk_ownership_tick(ownership_params);
+		for request in self.requests_overlapping(grid, chunk_region(chunk)) {
+			for stream_id in self.by_params.get(&request).into_iter().flatten() {
+				if let Some(stream) = self.streams.get_mut(stream_id)
+					&& !stream.finished
+				{
+					stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
+				}
+			}
+		}
+	}
+
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3), _dirty_state: DirtyState, data: Option<Option<Arc<Voxels>>>) {
+		self.complete_acquisition(grid, chunk, data.flatten().as_deref());
+	}
+}
+
+impl gather::ProducingNodeAPI<VoxelPresence> for VoxelStoreSource {
 	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
 		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
 	}
@@ -334,10 +413,6 @@ impl gather::ProducingNodeAPI<VoxelPresence> for VoxelStoreSource {
 }
 
 impl gather::ProducingNodeAPI<GridMassParts> for VoxelStoreSource {
-	fn cost(&self, request: &Request<GridMassParts>) -> Option<f32> {
-		self.grids.contains_key(&request.params).then_some(1.0)
-	}
-
 	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
 		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
 	}
@@ -347,69 +422,13 @@ impl gather::ProducingNodeAPI<GridMassParts> for VoxelStoreSource {
 	}
 }
 
-// ============================ Acquisitions ============================
-
-/// Requests the voxels of the chunks the store acquires, from their previous owners.
-///
-/// The chunk is transferred to the store right after it is requested, which makes the stream stale. The voxels are of
-/// the moment of the request, which is what the store needs, so they are kept anyway.
-#[derive(Component)]
-pub struct StoreAcquisitionNode {
-	gatherer: StreamGatherer<VoxelData>,
-}
-
-impl Default for StoreAcquisitionNode {
-	fn default() -> Self { Self { gatherer: StreamGatherer::keeping_stale() } }
-}
-
-impl StoreAcquisitionNode {
-	pub(crate) fn request(&mut self, requester: &mut Requester<VoxelData>, node: Entity, grid: GridId, chunk: IVec3, voxel_type: VoxelTypeInfo) {
-		let request = VoxelRequest { grid, area: chunk_region(chunk), lod: 0, voxel_type: Some(voxel_type.id) };
-		self.gatherer.request(requester, node, request);
-	}
-}
-
-impl SimpleRequesterAPI<VoxelData> for StoreAcquisitionNode {
-	fn push(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
-		self.gatherer.push_data(stream_id, params, dirty_state, data);
-	}
-
-	fn finish(&mut self, stream_id: StreamId, params: &VoxelRequest) {
-		self.gatherer.finish_data(stream_id, params);
-	}
-
-	fn dirty_data(&mut self, params: &VoxelRequest, _last_clean_tick: u64, diff: Option<&VoxelEdit>) {
-		self.gatherer.dirty_data(params, diff);
-	}
-}
-
-pub(crate) fn complete_store_acquisitions(
-	acquisitions: Single<(Entity, &mut StoreAcquisitionNode)>,
-	mut store: ParamSet<(Requester<VoxelData>, Single<&mut VoxelStoreSource>)>,
-) {
-	let (entity, mut acquisitions) = acquisitions.into_inner();
-	let mut completed = Vec::new();
-	{
-		let mut requester = store.p0();
-		for gathered in acquisitions.gatherer.update(&mut requester, entity) {
-			let Gathered::Complete(request, parts) = gathered else { continue };
-			acquisitions.gatherer.cancel(&mut requester, entity, &request);
-			completed.push((request, parts));
-		}
-	}
-	let mut store = store.p1();
-	for (request, parts) in completed {
-		store.complete_acquisition(request.grid, chunk_of(request.area.min()), &parts);
-	}
-}
-
 /// The consumers of edited voxels get the edit as a diff. Edits can grow the presence of the grid.
 pub(crate) fn dirty_store_edits(
 	store: Single<&mut VoxelStoreSource>,
 	mut voxels: gather::DataDirtier<VoxelData>,
+	mut chunks: simple::api::DataDirtier<ChunkData>,
 	mut presence: gather::DataDirtier<VoxelPresence>,
 	mut mass: gather::DataDirtier<GridMassParts>,
-	mut transferred: MessageWriter<ChunkMassTransferred>,
 ) {
 	let mut store = store.into_inner();
 	let store = &mut *store;
@@ -417,17 +436,10 @@ pub(crate) fn dirty_store_edits(
 	for (grid, delta) in std::mem::take(&mut store.mass_deltas) {
 		mass.mark_dirty(&grid, mass_tick, Some(&delta));
 	}
-	if !store.transferred_mass.is_empty() {
-		transferred.write_batch(
-			std::mem::take(&mut store.transferred_mass)
-				.into_iter()
-				.map(|(grid, mass)| ChunkMassTransferred { grid, mass }),
-		);
-	}
 
+	let tick = voxels.current_tick();
 	let edits = std::mem::take(&mut store.edits);
 	if edits.is_empty() { return; }
-	let tick = voxels.current_tick();
 	for (grid, region, edit) in edits {
 		for request in store.requests_overlapping(grid, region) {
 			for stream_id in store.by_params.get(&request).into_iter().flatten() {
@@ -439,6 +451,12 @@ pub(crate) fn dirty_store_edits(
 			}
 			voxels.mark_dirty(&request, tick, Some(&edit));
 		}
+		for chunk in chunks_in(region) {
+			if let Some(in_flight) = store.chunk_requests.get_mut(&(grid, chunk)) {
+				in_flight.dirty_state = in_flight.dirty_state.min(DirtyState::Dirty { tick });
+			}
+			chunks.mark_dirty(&(grid, chunk), tick, Some(&edit));
+		}
 		presence.mark_dirty(&grid, tick, Some(&region));
 	}
 }
@@ -446,6 +464,7 @@ pub(crate) fn dirty_store_edits(
 pub(crate) fn pass_store_data(
 	store: Single<(Entity, &mut VoxelStoreSource)>,
 	mut voxels: gather::DataPasser<VoxelData>,
+	mut chunks: simple::api::DataPasser<ChunkData>,
 	mut presence: gather::DataPasser<VoxelPresence>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
@@ -472,6 +491,9 @@ pub(crate) fn pass_store_data(
 		stream.finished = true;
 		voxels.finish(entity, stream_id, &params);
 	}
+	for (params, dirty_state, data) in std::mem::take(&mut store.immediate_chunk_passes) {
+		chunks.pass_data(entity, &params, dirty_state, data);
+	}
 	for message in store.receiver.try_iter() {
 		match message {
 			StoreMessage::Voxels(stream_id, result) => {
@@ -482,6 +504,12 @@ pub(crate) fn pass_store_data(
 				let Some(stream) = store.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
 				voxels.finish(entity, stream_id, &stream.request);
+			}
+			StoreMessage::Chunk(params, id, data) => {
+				let Some(in_flight) = store.chunk_requests.get(&params).filter(|state| state.id == id) else { continue };
+				let dirty_state = in_flight.dirty_state;
+				store.chunk_requests.remove(&params);
+				chunks.pass_data(entity, &params, dirty_state, data);
 			}
 		}
 	}

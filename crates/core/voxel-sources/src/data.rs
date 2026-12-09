@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use bevy::math::IVec3;
 use bile_data::DataType;
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndexKey;
 use tile_data::VoxelRegionResult;
-use voxel_data::{grid::GridId, voxels::VoxelTypeId};
+use voxel_data::{grid::GridId, voxels::{VoxelTypeId, Voxels}};
 
 use crate::edit::VoxelEdit;
 
@@ -30,6 +31,15 @@ pub struct VoxelData;
 impl DataType for VoxelData {
 	type Params = VoxelRequest;
 	type Data = VoxelRegion;
+	type Diff = VoxelEdit;
+}
+
+/// The base voxels of a single chunk, owned by one source at a time.
+pub struct ChunkData;
+
+impl DataType for ChunkData {
+	type Params = (GridId, IVec3);
+	type Data = Option<Arc<Voxels>>;
 	type Diff = VoxelEdit;
 }
 

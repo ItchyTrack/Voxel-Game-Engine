@@ -6,6 +6,14 @@ use basic_voxel::{BasicVoxel, LodVoxel};
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DirtyState, Request,
 	cancel_range::in_cancel_range,
+	simple::{
+		self,
+		api::SimpleFulfillerAPI,
+		ownership::{
+			api::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI},
+			storage::BileRegisterOwnershipFulfiller,
+		},
+	},
 	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
 };
 use bile_math::NonZeroRegion;
@@ -13,15 +21,15 @@ use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tile_data::{VoxelRegionResult, chunk_region};
-use voxel_data::voxels::VoxelType;
+use voxel_data::voxels::{VoxelType, Voxels};
 use voxel_data::grid::{Grid, GridId};
 use voxel_physics::{components::VoxelCollider, IsStatic, RigidBody};
 use voxel_lightyear::ReplicateVoxels;
-use voxel_mass::{ChunkMassTransferred, GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin};
-use voxel_sources::{SourceId, VoxelData, VoxelOwnership, VoxelPresence, VoxelRequest, VoxelSourceChanged, VoxelSourcesPlugin, bounds_of_chunks, edit::GridEditIdManager};
+use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin};
+use voxel_sources::{ChunkData, GivenChunks, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, bounds_of_chunks, chunk_ownership_tick, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 
-use super::generation::{build_planet_region, planet_mass_properties, planet_voxel, planet_lod_voxel};
+use super::generation::{build_planet_region, planet_chunk_mass_properties, planet_lod_voxel, planet_mass_properties, planet_voxel};
 use super::tiles::{planet_tiles, tile_has_chunk};
 
 pub struct ProceduralPlanetPlugin;
@@ -36,15 +44,14 @@ impl Plugin for ProceduralPlanetPlugin {
 		}
 		let _ = planet_tiles();
 		let grids = Arc::new(OnceLock::new());
-		let ownership = app.world().resource::<VoxelOwnership>().clone();
-		let id = ownership.register_source();
 		app.world_mut().spawn((
 			Name::new("ProceduralPlanetSource"),
-			ProceduralPlanetSource::new(id, ownership, grids.clone()),
+			ProceduralPlanetSource::new(grids.clone()),
 		));
 		app.register_producer_gather::<VoxelData, ProceduralPlanetSource>()
 			.register_producer_gather::<VoxelPresence, ProceduralPlanetSource>()
 			.register_producer_gather::<GridMassParts, ProceduralPlanetSource>()
+			.register_ownership_fulfiller::<ChunkData, ProceduralPlanetSource>()
 			.insert_resource(PlanetGridMap { grids })
 			.add_systems(Startup, spawn_planet)
 			.add_systems(BileDataSchedule, (
@@ -62,6 +69,13 @@ struct PlanetGridMap {
 enum PlanetMessage {
 	Voxels(StreamId, VoxelRegionResult),
 	Finished(StreamId),
+	Chunk((GridId, IVec3), u64, Option<Arc<Voxels>>),
+}
+
+struct PlanetChunkRequest {
+	id: u64,
+	allowed_ticks: Vec<DirtyState>,
+	cancellation: CancellationToken,
 }
 
 struct PlanetFinishGuard {
@@ -85,31 +99,41 @@ struct PlanetStream {
 
 #[derive(Component)]
 struct ProceduralPlanetSource {
-	id: SourceId,
-	ownership: VoxelOwnership,
+	given_chunks: GivenChunks,
+	next_chunk_request_id: u64,
+	chunk_requests: FxHashMap<(GridId, IVec3), PlanetChunkRequest>,
+	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
 	grids: Arc<OnceLock<HashMap<GridId, usize>>>,
 	sender: Sender<PlanetMessage>,
 	receiver: Receiver<PlanetMessage>,
 	streams: FxHashMap<StreamId, PlanetStream>,
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
+	immediate_finishes: Vec<(StreamId, VoxelRequest)>,
+	pending_mass_transfers: FxHashSet<(GridId, IVec3)>,
+	pending_mass_removals: Vec<(GridId, MassProperties)>,
 	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
 	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
 	given_away_mass: HashMap<GridId, MassProperties>,
 }
 
 impl ProceduralPlanetSource {
-	fn new(id: SourceId, ownership: VoxelOwnership, grids: Arc<OnceLock<HashMap<GridId, usize>>>) -> Self {
+	fn new(grids: Arc<OnceLock<HashMap<GridId, usize>>>) -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
 		Self {
-			id,
-			ownership,
+			given_chunks: GivenChunks::default(),
+			next_chunk_request_id: 0,
+			chunk_requests: FxHashMap::default(),
+			immediate_chunk_passes: Vec::new(),
 			grids,
 			sender,
 			receiver,
 			streams: FxHashMap::default(),
 			by_params: FxHashMap::default(),
 			requests: FxHashMap::default(),
+			immediate_finishes: Vec::new(),
+			pending_mass_transfers: FxHashSet::default(),
+			pending_mass_removals: Vec::new(),
 			pending_presence: Vec::new(),
 			pending_mass: Vec::new(),
 			given_away_mass: HashMap::new(),
@@ -124,24 +148,17 @@ impl ProceduralPlanetSource {
 		self.tile_index(grid).is_some_and(|tile_index| planet_tiles().get(tile_index).is_some())
 	}
 
-	fn dirty_region(&mut self, grid: GridId, region: NonZeroRegion, tick: u64, voxels: &mut gather::DataDirtier<VoxelData>) {
+	fn mark_in_flight_dirty(&mut self, grid: GridId, region: NonZeroRegion, tick: u64) {
+		let Some(index) = self.requests.get(&grid) else { return };
 		let mut overlapping = Vec::new();
-		if let Some(index) = self.requests.get(&grid) {
-			index.for_each_overlapping(region, |request| overlapping.push(request));
-		}
+		index.for_each_overlapping(region, |request| overlapping.push(request));
 		for request in overlapping {
-			let mut dirtied_finished = false;
 			for stream_id in self.by_params.get(&request).into_iter().flatten() {
-				if let Some(stream) = self.streams.get_mut(stream_id) {
-					if stream.finished {
-						dirtied_finished = true;
-					} else {
-						stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
-					}
+				if let Some(stream) = self.streams.get_mut(stream_id)
+					&& !stream.finished
+				{
+					stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
 				}
-			}
-			if dirtied_finished {
-				voxels.mark_dirty(&request, tick, None);
 			}
 		}
 	}
@@ -161,12 +178,16 @@ impl ProceduralPlanetSource {
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for ProceduralPlanetSource {
-	fn cost(&self, request: &Request<VoxelData>) -> Option<f32> {
-		self.serves(request.params.grid).then_some(1.0)
-	}
-
 	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
 		let params = request.params;
+		let Some(tile_index) = self.tile_index(params.grid) else {
+			self.immediate_finishes.push((stream_id, params));
+			return;
+		};
+		let Some(tile) = planet_tiles().get(tile_index) else {
+			self.immediate_finishes.push((stream_id, params));
+			return;
+		};
 		let cancellation = CancellationToken::new();
 		self.streams.insert(stream_id, PlanetStream {
 			request: params,
@@ -179,10 +200,9 @@ impl gather::ProducingNodeAPI<VoxelData> for ProceduralPlanetSource {
 		self.requests.entry(params.grid).or_default().insert(params);
 
 		let guard = PlanetFinishGuard { stream_id, sender: self.sender.clone() };
-		let Some(tile_index) = self.tile_index(params.grid) else { return };
-		let Some(tile) = planet_tiles().get(tile_index) else { return };
-		let mut owned_chunks = self.ownership.owned_chunks(self.id, true, params.grid, params.area);
-		owned_chunks.retain(|&chunk| tile_has_chunk(tile, chunk));
+		let owned_chunks: Vec<_> = self.given_chunks.owned_in(params.grid, params.area)
+			.filter(|&chunk| tile_has_chunk(tile, chunk))
+			.collect();
 		if owned_chunks.is_empty() { return; }
 		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
 
@@ -217,11 +237,71 @@ impl gather::ProducingNodeAPI<VoxelData> for ProceduralPlanetSource {
 	}
 }
 
-impl gather::ProducingNodeAPI<VoxelPresence> for ProceduralPlanetSource {
-	fn cost(&self, request: &Request<VoxelPresence>) -> Option<f32> {
-		self.serves(request.params).then_some(1.0)
+impl SimpleFulfillerAPI<ChunkData> for ProceduralPlanetSource {
+	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
+		let (grid, chunk) = request.params;
+		(self.serves(grid) && self.given_chunks.is_owned(grid, chunk)).then_some(1.0)
 	}
 
+	fn request(&mut self, request: Request<ChunkData>) {
+		let (grid, chunk) = request.params;
+		let Some(tile_index) = self.tile_index(grid) else {
+			self.immediate_chunk_passes.push(((grid, chunk), None));
+			return;
+		};
+		let Some(_) = planet_tiles().get(tile_index).filter(|tile| tile_has_chunk(tile, chunk)) else {
+			self.immediate_chunk_passes.push(((grid, chunk), None));
+			return;
+		};
+		if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
+			in_flight.allowed_ticks.push(request.allowed_tick);
+			return;
+		}
+		let id = self.next_chunk_request_id;
+		self.next_chunk_request_id += 1;
+		let cancellation = CancellationToken::new();
+		let sender = self.sender.clone();
+		self.chunk_requests.insert((grid, chunk), PlanetChunkRequest {
+			id,
+			allowed_ticks: vec![request.allowed_tick],
+			cancellation: cancellation.clone(),
+		});
+		AsyncPriorityTaskPool::get().spawn(1.0, async move {
+			let _span = bevy::log::info_span!("PlanetSource chunk build").entered();
+			if cancellation.is_cancelled() { return; }
+			let voxels = build_planet_region(tile_index, chunk_region(chunk), &[chunk], 0, &cancellation, planet_voxel).map(Arc::new);
+			if !cancellation.is_cancelled() {
+				let _ = sender.send(PlanetMessage::Chunk((grid, chunk), id, voxels));
+			}
+		});
+	}
+
+	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {
+		if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
+			self.immediate_chunk_passes.retain(|(pending, _)| pending != params);
+		}
+		if let Some(in_flight) = self.chunk_requests.get_mut(params) {
+			in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+			if in_flight.allowed_ticks.is_empty() {
+				in_flight.cancellation.cancel();
+				self.chunk_requests.remove(params);
+			}
+		}
+	}
+}
+
+impl OwnershipFulfillerAPI<ChunkData> for ProceduralPlanetSource {
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
+		if self.serves(grid) && self.given_chunks.give(grid, chunk) {
+			self.pending_mass_transfers.insert((grid, chunk));
+			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
+		}
+	}
+
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
+}
+
+impl gather::ProducingNodeAPI<VoxelPresence> for ProceduralPlanetSource {
 	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
 		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
 	}
@@ -232,10 +312,6 @@ impl gather::ProducingNodeAPI<VoxelPresence> for ProceduralPlanetSource {
 }
 
 impl gather::ProducingNodeAPI<GridMassParts> for ProceduralPlanetSource {
-	fn cost(&self, request: &Request<GridMassParts>) -> Option<f32> {
-		self.serves(request.params).then_some(1.0)
-	}
-
 	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
 		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
 	}
@@ -246,32 +322,31 @@ impl gather::ProducingNodeAPI<GridMassParts> for ProceduralPlanetSource {
 }
 
 fn dirty_planet_source(
-	node: Single<&mut ProceduralPlanetSource>,
-	mut changes: MessageReader<VoxelSourceChanged>,
-	mut voxels: gather::DataDirtier<VoxelData>,
-	mut transferred: MessageReader<ChunkMassTransferred>,
+	mut node: Single<&mut ProceduralPlanetSource>,
 	mut mass: gather::DataDirtier<GridMassParts>,
 ) {
-	let mut node = node.into_inner();
 	let node = &mut *node;
-	let tick = voxels.current_tick();
-	for change in changes.read() {
-		if change.source.is_none_or(|source| source == node.id) {
-			node.dirty_region(change.grid, change.region, tick, &mut voxels);
-		}
-	}
 	let mass_tick = mass.current_tick();
-	for transferred in transferred.read() {
-		if !node.serves(transferred.grid) { continue; }
-		let given_away = node.given_away_mass.entry(transferred.grid).or_insert(MassProperties::ZERO);
-		*given_away = given_away.add(transferred.mass);
-		mass.mark_dirty(&transferred.grid, mass_tick, Some(&MassDelta { removed: transferred.mass, ..default() }));
+	for (grid, removed) in std::mem::take(&mut node.pending_mass_removals) {
+		if !node.serves(grid) { continue; }
+		mass.mark_dirty(&grid, mass_tick, Some(&MassDelta { removed, ..default() }));
 	}
+}
+
+fn finish_planet_chunk_transfer(node: &mut ProceduralPlanetSource, grid: GridId, chunk: IVec3) {
+	if !node.pending_mass_transfers.remove(&(grid, chunk)) { return; }
+	let Some(tile) = node.tile_index(grid).and_then(|tile_index| planet_tiles().get(tile_index)) else { return };
+	if !tile_has_chunk(tile, chunk) { return; }
+	let removed = planet_chunk_mass_properties(tile, chunk);
+	let given_away = node.given_away_mass.entry(grid).or_insert(MassProperties::ZERO);
+	*given_away = given_away.add(removed);
+	node.pending_mass_removals.push((grid, removed));
 }
 
 fn pass_planet_data(
 	node: Single<(Entity, &mut ProceduralPlanetSource)>,
 	mut voxels: gather::DataPasser<VoxelData>,
+	mut chunks: simple::api::DataPasser<ChunkData>,
 	mut presence: gather::DataPasser<VoxelPresence>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
@@ -297,7 +372,15 @@ fn pass_planet_data(
 		}
 		mass.finish(entity, stream_id, &grid);
 	}
-	for message in node.receiver.try_iter() {
+	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
+		voxels.finish(entity, stream_id, &params);
+	}
+	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
+		finish_planet_chunk_transfer(node, params.0, params.1);
+		chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+	}
+	let messages: Vec<_> = node.receiver.try_iter().collect();
+	for message in messages {
 		match message {
 			PlanetMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
@@ -307,6 +390,13 @@ fn pass_planet_data(
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
 				voxels.finish(entity, stream_id, &stream.request);
+			}
+			PlanetMessage::Chunk(params, id, data) => {
+				if node.chunk_requests.get(&params).is_some_and(|state| state.id == id) {
+					node.chunk_requests.remove(&params);
+					finish_planet_chunk_transfer(node, params.0, params.1);
+					chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+				}
 			}
 		}
 	}

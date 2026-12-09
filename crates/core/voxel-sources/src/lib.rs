@@ -1,18 +1,23 @@
+mod chunks;
 mod data;
 pub mod edit;
 mod gatherer;
-mod ownership;
 mod presence;
 
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
-use bile_data::{BileDataPlugin, BileDataSchedule, BileDataSystemSet, streaming::{api::RequesterAPI, storage::BileAddStreamingStorage}};
+use bile_data::{
+	BileDataPlugin, BileDataSchedule, BileDataSystemSet,
+	dyn_system_params::RegisterDynParam,
+	simple::ownership::{api::OwnershipFulfillerParams, storage::BileAddOwnershipStorage},
+	streaming::{api::RequesterAPI, storage::BileAddStreamingStorage},
+};
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, TileDataPlugin};
 
 pub use crate::{
-	data::{VoxelData, VoxelPresence, VoxelRegion, VoxelRequest},
+	chunks::{ChunkStateTick, GivenChunks, chunk_ownership_tick},
+	data::{ChunkData, VoxelData, VoxelPresence, VoxelRegion, VoxelRequest},
 	gatherer::{Gathered, StreamGatherer},
-	ownership::{SourceId, VoxelOwnership, VoxelSourceChanged},
 	presence::{ChunkPresenceNode, bounds_of_chunks},
 };
 
@@ -33,9 +38,9 @@ impl Plugin for VoxelSourcesPlugin {
 			app.add_plugins(TileDataPlugin);
 		}
 		app.add_streaming_storage::<VoxelData>()
+			.add_ownership_storage::<ChunkData>()
+			.register_dyn_param::<OwnershipFulfillerParams<ChunkData>, ChunkStateTick>()
 			.add_streaming_storage::<VoxelPresence>()
-			.init_resource::<VoxelOwnership>()
-			.add_message::<VoxelSourceChanged>()
 			.add_message::<bile_region_loader::RegionUpdated>();
 
 		app.world_mut().spawn((Name::new("Chunk Presence Node"), ChunkPresenceNode::default()));

@@ -28,13 +28,6 @@ pub struct MassDelta {
 	pub released: MassError,
 }
 
-/// The mass of chunks that sources that own by default gave away. It is taken out of their part.
-#[derive(Message, Clone, Copy, Debug)]
-pub struct ChunkMassTransferred {
-	pub grid: GridId,
-	pub mass: MassProperties,
-}
-
 /// The mass of a grid, gathered from the parts of every source that serves it. Edits pass on their changes as diffs.
 pub struct GridMassParts;
 

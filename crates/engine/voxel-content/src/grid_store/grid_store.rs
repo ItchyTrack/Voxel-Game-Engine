@@ -118,6 +118,15 @@ impl GridStore {
 		self.chunks.get(&chunk)?.get()
 	}
 
+	pub(crate) fn lose_chunk(&mut self, chunk: IVec3, mass_readers: &VoxelMassReaders) -> Option<MassProperties> {
+		let stored = self.chunks.remove(&chunk)?;
+		(stored.ownership != ChunkOwnership::Unowned).then(|| {
+			stored.get()
+				.and_then(|version| version.voxels())
+				.map_or(MassProperties::ZERO, |voxels| chunk_mass(mass_readers, chunk, &voxels))
+		})
+	}
+
 	pub(crate) fn complete_acquisition(
 		&mut self,
 		chunk: IVec3,

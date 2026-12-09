@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
-use bile_data::streaming::api::Requester;
+use bile_data::simple::ownership::api::DataTransferer;
 use tile_data::{chunk_region, chunks_in};
 use voxel_data::grid::{Grid, GridId};
 use voxel_mass::{
@@ -9,21 +9,19 @@ use voxel_mass::{
 	edit_reservation_error,
 };
 use voxel_sources::{
-	VoxelData, VoxelSourceChanged,
+	ChunkData,
 	edit::{GridEdit, GridEditId, GridEditIdManager, GridGeneration, VoxelEdit},
 };
 
-use super::{StoreAcquisitionNode, VoxelStoreSource, grid_store::ChunkOwnership};
+use super::{VoxelStoreSource, grid_store::ChunkOwnership};
 
 #[derive(SystemParam)]
 pub struct GridStoreEditApi<'w, 's> {
-	// The requester reaches every voxel source, the store too
+	// The transferer reaches every voxel source, the store too
 	store: ParamSet<'w, 's, (
-		Single<'w, 's, &'static mut VoxelStoreSource>,
-		Requester<'w, 's, VoxelData>,
+		Single<'w, 's, (Entity, &'static mut VoxelStoreSource)>,
+		DataTransferer<'w, 's, ChunkData>,
 	)>,
-	acquisitions: Single<'w, 's, (Entity, &'static mut StoreAcquisitionNode)>,
-	changed: MessageWriter<'w, VoxelSourceChanged>,
 	edit_mass_readers: Res<'w, GridEditMassReaders>,
 	voxel_mass_readers: Res<'w, VoxelMassReaders>,
 	grids: Query<'w, 's, (&'static Grid, &'static mut GridEditIdManager, Option<&'static GridMassProperties>)>,
@@ -46,12 +44,12 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 		let affected_region = edit.affected_region();
 		let mass_bearing = self.voxel_mass_readers.contains(voxel_type.id);
 
-		let (store_id, chunk_ownership): (_, Vec<_>) = {
-			let store = self.store.p0();
+		let (store_entity, chunk_ownership): (_, Vec<_>) = {
+			let (store_entity, store) = self.store.p0().into_inner();
 			let chunk_ownership = chunks_in(affected_region)
 				.map(|chunk| (chunk, store.chunk_ownership(grid, chunk)))
 				.collect();
-			(store.id(), chunk_ownership)
+			(store_entity, chunk_ownership)
 		};
 
 		if mass_bearing {
@@ -87,31 +85,29 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 		};
 		let edit = Arc::<dyn GridEdit>::from(edit);
 
-		// The voxels of the chunks the store does not own yet are requested before they are transferred to it, so they
-		// come from their previous owners
 		let acquiring: Vec<_> = chunk_ownership.iter()
 			.filter(|(_, ownership)| *ownership == ChunkOwnership::Unowned)
 			.map(|&(chunk, _)| chunk)
 			.collect();
+
 		{
-			let (entity, acquisitions) = &mut *self.acquisitions;
-			let mut requester = self.store.p1();
+			let mut store = self.store.p0().into_inner().1;
+			store.set_mass_readers(self.voxel_mass_readers.clone());
 			for &chunk in &acquiring {
-				acquisitions.request(&mut requester, *entity, grid, chunk, voxel_type);
+				store.begin_acquisition(grid, chunk, voxel_type, previous_generation);
 			}
+			for ((chunk, _), reserved_error) in chunk_ownership.into_iter().zip(reservations) {
+				store.apply_edit_or_queue(grid, chunk, voxel_type, generation, edit.clone(), reserved_error);
+			}
+			store.edited(grid, VoxelEdit::new(edit_id, edit));
 		}
 
-		let mut store = self.store.p0();
-		store.set_mass_readers(self.voxel_mass_readers.clone());
-		for &chunk in &acquiring {
-			store.begin_acquisition(grid, chunk, voxel_type, previous_generation);
-			self.changed.write(VoxelSourceChanged { source: None, grid, region: chunk_region(chunk) });
+		// Transferred after `begin_acquisition` so the store owns incoming edits and consumer requests while the
+		// previous owner builds the baseline chunk.
+		let mut transferer = self.store.p1();
+		for chunk in acquiring {
+			transferer.transfer(store_entity, (grid, chunk));
 		}
-		for ((chunk, _), reserved_error) in chunk_ownership.into_iter().zip(reservations) {
-			store.apply_edit_or_queue(grid, chunk, voxel_type, generation, edit.clone(), reserved_error);
-		}
-		store.edited(grid, VoxelEdit::new(edit_id, edit));
-		self.changed.write(VoxelSourceChanged { source: Some(store_id), grid, region: tile_data::chunk_aligned(affected_region) });
 		Ok((edit_id, generation))
 	}
 }
