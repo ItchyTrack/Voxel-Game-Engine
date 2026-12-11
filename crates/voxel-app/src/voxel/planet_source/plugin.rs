@@ -70,6 +70,7 @@ enum PlanetMessage {
 	Voxels(StreamId, VoxelRegionResult),
 	Finished(StreamId),
 	Chunk((GridId, IVec3), u64, Option<Arc<Voxels>>),
+	Mass(StreamId, usize, MassProperties),
 }
 
 struct PlanetChunkRequest {
@@ -97,6 +98,12 @@ struct PlanetStream {
 	finished: bool,
 }
 
+struct PlanetMassStream {
+	grid: GridId,
+	allowed_tick: DirtyState,
+	cancellation: CancellationToken,
+}
+
 #[derive(Component)]
 struct ProceduralPlanetSource {
 	given_chunks: FxHashMap<GridId, FxHashSet<IVec3>>,
@@ -113,7 +120,10 @@ struct ProceduralPlanetSource {
 	pending_mass_transfers: FxHashSet<(GridId, IVec3)>,
 	pending_mass_removals: Vec<(GridId, MassProperties)>,
 	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
-	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
+	mass_streams: FxHashMap<StreamId, PlanetMassStream>,
+	mass_by_grid: FxHashMap<GridId, FxHashSet<StreamId>>,
+	immediate_mass_passes: Vec<(StreamId, GridId, DirtyState, Option<MassProperties>)>,
+	tile_masses: FxHashMap<usize, MassProperties>,
 	given_away_mass: HashMap<GridId, MassProperties>,
 }
 
@@ -135,7 +145,10 @@ impl ProceduralPlanetSource {
 			pending_mass_transfers: FxHashSet::default(),
 			pending_mass_removals: Vec::new(),
 			pending_presence: Vec::new(),
-			pending_mass: Vec::new(),
+			mass_streams: FxHashMap::default(),
+			mass_by_grid: FxHashMap::default(),
+			immediate_mass_passes: Vec::new(),
+			tile_masses: FxHashMap::default(),
 			given_away_mass: HashMap::new(),
 		}
 	}
@@ -174,6 +187,16 @@ impl ProceduralPlanetSource {
 			index.remove(stream.request);
 			if index.is_empty() { self.requests.remove(&stream.request.grid); }
 		}
+	}
+
+	fn remove_mass_stream(&mut self, stream_id: StreamId) -> Option<PlanetMassStream> {
+		let stream = self.mass_streams.remove(&stream_id)?;
+		stream.cancellation.cancel();
+		if let Some(streams) = self.mass_by_grid.get_mut(&stream.grid) {
+			streams.remove(&stream_id);
+			if streams.is_empty() { self.mass_by_grid.remove(&stream.grid); }
+		}
+		Some(stream)
 	}
 }
 
@@ -314,11 +337,49 @@ impl gather::ProducingNodeAPI<VoxelPresence> for ProceduralPlanetSource {
 
 impl gather::ProducingNodeAPI<GridMassParts> for ProceduralPlanetSource {
 	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
-		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
+		let grid = request.params;
+		let Some(tile_index) = self.tile_index(grid) else {
+			self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, None));
+			return;
+		};
+		if planet_tiles().get(tile_index).is_none() {
+			self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, None));
+			return;
+		}
+		if let Some(&properties) = self.tile_masses.get(&tile_index) {
+			self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, Some(properties)));
+			return;
+		}
+		let cancellation = CancellationToken::new();
+		self.mass_streams.insert(stream_id, PlanetMassStream {
+			grid,
+			allowed_tick: request.allowed_tick,
+			cancellation: cancellation.clone(),
+		});
+		self.mass_by_grid.entry(grid).or_default().insert(stream_id);
+
+		let sender = self.sender.clone();
+		AsyncPriorityTaskPool::get().spawn(1.0, async move {
+			let _span = bevy::log::info_span!("PlanetSource mass").entered();
+			if let Some(properties) = planet_mass_properties(tile_index, &cancellation)
+				&& !cancellation.is_cancelled()
+			{
+				let _ = sender.send(PlanetMessage::Mass(stream_id, tile_index, properties));
+			}
+		});
 	}
 
 	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+		self.immediate_mass_passes.retain(|&(_, pending_grid, allowed_tick, _)| {
+			pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest)
+		});
+		let cancelled: Vec<_> = self.mass_by_grid.get(grid).into_iter().flatten()
+			.filter(|stream| self.mass_streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+			.copied()
+			.collect();
+		for stream in cancelled {
+			self.remove_mass_stream(stream);
+		}
 	}
 }
 
@@ -344,6 +405,23 @@ fn finish_planet_chunk_transfer(node: &mut ProceduralPlanetSource, grid: GridId,
 	node.pending_mass_removals.push((grid, removed));
 }
 
+fn pass_planet_mass(
+	entity: Entity,
+	stream_id: StreamId,
+	grid: GridId,
+	properties: Option<MassProperties>,
+	given_away_mass: &HashMap<GridId, MassProperties>,
+	mass: &mut gather::DataPasser<GridMassParts>,
+) {
+	if let Some(mut properties) = properties {
+		if let Some(&given_away) = given_away_mass.get(&grid) {
+			properties = properties.replaced([(given_away, MassProperties::ZERO)]);
+		}
+		mass.push(entity, stream_id, &grid, DirtyState::UpToDate, MassPart { properties, error: MassError::ZERO });
+	}
+	mass.finish(entity, stream_id, &grid);
+}
+
 fn pass_planet_data(
 	node: Single<(Entity, &mut ProceduralPlanetSource)>,
 	mut voxels: gather::DataPasser<VoxelData>,
@@ -363,15 +441,17 @@ fn pass_planet_data(
 		}
 		presence.finish(entity, stream_id, &grid);
 	}
-	for (stream_id, grid, _) in std::mem::take(&mut node.pending_mass) {
-		if let Some(tile) = node.tile_index(grid).and_then(|tile_index| planet_tiles().get(tile_index)) {
-			let mut properties = planet_mass_properties(tile);
-			if let Some(&given_away) = node.given_away_mass.get(&grid) {
-				properties = properties.replaced([(given_away, MassProperties::ZERO)]);
+	for (stream_id, grid, _, properties) in std::mem::take(&mut node.immediate_mass_passes) {
+		pass_planet_mass(entity, stream_id, grid, properties, &node.given_away_mass, &mut mass);
+	}
+	let messages: Vec<_> = node.receiver.try_iter().collect();
+	for message in &messages {
+		if let &PlanetMessage::Mass(stream_id, tile_index, properties) = message {
+			node.tile_masses.insert(tile_index, properties);
+			if let Some(stream) = node.remove_mass_stream(stream_id) {
+				pass_planet_mass(entity, stream_id, stream.grid, Some(properties), &node.given_away_mass, &mut mass);
 			}
-			mass.push(entity, stream_id, &grid, DirtyState::UpToDate, MassPart { properties, error: MassError::ZERO });
 		}
-		mass.finish(entity, stream_id, &grid);
 	}
 	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
 		voxels.finish(entity, stream_id, &params);
@@ -380,7 +460,6 @@ fn pass_planet_data(
 		finish_planet_chunk_transfer(node, params.0, params.1);
 		chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
 	}
-	let messages: Vec<_> = node.receiver.try_iter().collect();
 	for message in messages {
 		match message {
 			PlanetMessage::Voxels(stream_id, result) => {
@@ -399,6 +478,7 @@ fn pass_planet_data(
 					chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
 				}
 			}
+			PlanetMessage::Mass(..) => {}
 		}
 	}
 }

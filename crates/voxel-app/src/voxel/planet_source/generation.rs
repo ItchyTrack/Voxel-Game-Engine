@@ -71,6 +71,22 @@ fn emit_chunk_boxes<'a>(
 	voxel_ref: VoxelRef<'a>,
 	areas: &mut Vec<(UVec3, UVec3, VoxelRef<'a>)>,
 ) {
+	for_each_chunk_box(tile, origin, step, extent, |x, y, z, w, h, d| {
+		areas.push((
+			chunk_offset + UVec3::new(x as u32, y as u32, z as u32),
+			UVec3::new(w as u32, h as u32, d as u32),
+			voxel_ref,
+		));
+	});
+}
+
+fn for_each_chunk_box(
+	tile: &PlanetTile,
+	origin: IVec3,
+	step: i32,
+	extent: usize,
+	mut push_box: impl FnMut(usize, usize, usize, usize, usize, usize),
+) {
 	const MAX_EXTENT: usize = CHUNK_SIZE as usize;
 	let mut z0s = [extent as u8; MAX_EXTENT * MAX_EXTENT];
 	let mut z1s = [0u8; MAX_EXTENT * MAX_EXTENT];
@@ -94,14 +110,6 @@ fn emit_chunk_boxes<'a>(
 	});
 
 	if chunk_non_empty == 0 { return; }
-
-	let mut push_box = |x: usize, y: usize, z: usize, w: usize, h: usize, d: usize| {
-		areas.push((
-			chunk_offset + UVec3::new(x as u32, y as u32, z as u32),
-			UVec3::new(w as u32, h as u32, d as u32),
-			voxel_ref,
-		));
-	};
 
 	if chunk_non_empty == extent * extent && chunk_min_z0 == chunk_max_z0 && chunk_min_z1 == chunk_max_z1 {
 		push_box(0, 0, chunk_min_z0 as usize, extent, extent, (chunk_min_z1 - chunk_min_z0) as usize);
@@ -229,41 +237,58 @@ fn emit_4x4_band(
 	}
 }
 
-pub(super) fn planet_mass_properties(tile: &PlanetTile) -> MassProperties {
-	let mut total = MassProperties::ZERO;
+pub(super) fn planet_mass_properties(tile_index: usize, cancellation: &CancellationToken) -> Option<MassProperties> {
+	let _zone = span!("planet mass properties");
+	let tile = planet_tiles().get(tile_index)?;
+	let mut chunk_masses = Vec::with_capacity(tile.present_chunks.len());
+	let mut boxes = Vec::new();
 	for &chunk in &tile.present_chunks {
-		total = total.add(planet_chunk_mass_properties(tile, chunk));
+		if cancellation.is_cancelled() { return None; }
+		let mass = planet_chunk_mass_properties_with(tile, chunk, &mut boxes);
+		if mass.mass.0 != 0 {
+			chunk_masses.push(mass);
+		}
 	}
+	let total = MassProperties::sum(chunk_masses);
 	assert!(total.rotational_inertia.0.mat.is_finite(), "planet mass estimate has non-finite inertia");
-	total
+	Some(total)
 }
 
 pub(super) fn planet_chunk_mass_properties(tile: &PlanetTile, chunk: IVec3) -> MassProperties {
-	let origin = chunk_origin(chunk);
-	let mut properties = MassProperties::ZERO;
-
-	for_each_shape_column(tile, origin, 1, |x, y, z0, z1| {
-		let voxel_x = origin.x + x;
-		let voxel_y = origin.y + y;
-		let voxel_z = origin.z + z0;
-		let length = u64::try_from(z1.checked_sub(z0).expect("planet column length underflow"))
-			.expect("planet column length is negative");
-		properties = properties.add(vertical_run_mass_properties(
-			DVec3::new(f64::from(voxel_x), f64::from(voxel_y), f64::from(voxel_z)), length,
-		));
-	});
-
-	properties
+	let mut boxes = Vec::new();
+	planet_chunk_mass_properties_with(tile, chunk, &mut boxes)
 }
 
-fn vertical_run_mass_properties(origin: DVec3, count: u64) -> MassProperties {
-	let mass = u64::from(PLANET_VOXEL_MASS) * count;
-	let length = count as f64;
+fn planet_chunk_mass_properties_with(
+	tile: &PlanetTile,
+	chunk: IVec3,
+	boxes: &mut Vec<MassProperties>,
+) -> MassProperties {
+	boxes.clear();
+	let origin = chunk_origin(chunk);
+	for_each_chunk_box(tile, origin, 1, CHUNK_SIZE as usize, |x, y, z, w, h, d| {
+		boxes.push(box_mass_properties(
+			DVec3::new(f64::from(origin.x + x as i32), f64::from(origin.y + y as i32), f64::from(origin.z + z as i32)),
+			w as u64,
+			h as u64,
+			d as u64,
+		));
+	});
+	MassProperties::sum(boxes.iter().copied())
+}
+
+fn box_mass_properties(origin: DVec3, w: u64, h: u64, d: u64) -> MassProperties {
+	let mass = u64::from(PLANET_VOXEL_MASS) * w * h * d;
+	let size = DVec3::new(w as f64, h as f64, d as f64);
 	MassProperties {
 		mass: Mass(mass),
-		center_of_mass: CenterOfMass(origin + DVec3::new(0.5, 0.5, length * 0.5)),
+		center_of_mass: CenterOfMass(origin + size * 0.5),
 		rotational_inertia: RotationalInertia(InertiaTensor::from_mat3(DMat3::from_diagonal(
-			DVec3::new(1.0 + length * length, 1.0 + length * length, 2.0) * (mass as f64 / 12.0),
+			DVec3::new(
+				size.y * size.y + size.z * size.z,
+				size.x * size.x + size.z * size.z,
+				size.x * size.x + size.y * size.y,
+			) * (mass as f64 / 12.0),
 		))),
 	}
 }
