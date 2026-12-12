@@ -1,94 +1,75 @@
 use bevy::prelude::*;
-use bile_tiles::TileKey;
-use voxel_data::aabb::aabb_of_transformed_aabb;
-use voxel_data::bvh::BVH;
+use bile_scene::invert_unit_transform;
+use bile_tiles::TileSceneQuery;
 use voxel_query::OccupancyTileData;
 
 use crate::collision::{Collision, Collisions, HalfCollision};
-use crate::GridId;
 use crate::components::{IsStatic, RigidBody, VoxelCollider};
 use crate::narrowphase::get_collisions_between_tiles;
 use crate::transform_ext::TransformExt;
 
-struct TileCollider<'a> {
-	body: Entity,
-	body_transform: Transform,
-	grid: GridId,
-	tree: &'a voxel_query::OccupancyTree,
-	transform: Transform,
-	tile_origin: IVec3,
-	is_static: bool,
-}
-
 pub(crate) fn detect_collisions(
 	mut collisions: ResMut<Collisions>,
-	bodies: Query<(Entity, &Transform, Has<IsStatic>), With<RigidBody>>,
-	grids: Query<(&Transform, &ChildOf), With<VoxelCollider>>,
-	tiles: Query<(&TileKey, &ChildOf, &OccupancyTileData)>,
+	tile_scene: TileSceneQuery<With<OccupancyTileData>, With<VoxelCollider>>,
+	dynamic_bodies: Query<Entity, (With<RigidBody>, Without<IsStatic>)>,
+	rigid_bodies: Query<Has<IsStatic>, With<RigidBody>>,
+	tiles: Query<&OccupancyTileData>,
 ) {
-	let mut colliders = Vec::new();
-	for (key, tile_parent, occupancy) in &tiles {
-		let grid = tile_parent.parent();
-		let Ok((grid_transform, parent)) = grids.get(grid) else { continue };
-		let Ok((body, body_transform, is_static)) = bodies.get(parent.parent()) else { continue };
-		if !body_transform.scale.abs_diff_eq(Vec3::ONE, 1e-5)
-			|| !grid_transform.scale.abs_diff_eq(Vec3::ONE, 1e-5)
-		{
-			continue;
-		}
-		let tile_origin = key.region.min();
-		let transform = *body_transform * *grid_transform * Transform::from_translation(tile_origin.as_vec3());
-		colliders.push(TileCollider {
-			body,
-			body_transform: *body_transform,
-			grid,
-			tree: &occupancy.tree,
-			transform,
-			tile_origin,
-			is_static,
-		});
-	}
-
-	let bounds = colliders.iter().enumerate().filter_map(|(index, collider)| {
-		let bounds = collider.tree.occupied_bounds()?;
-		Some((index, aabb_of_transformed_aabb(&collider.transform, bounds.min().as_vec3(), bounds.end().as_vec3())))
-	}).collect();
-	let bvh = BVH::new(bounds);
 	let mut detected = Vec::new();
+	let scene = tile_scene.scene();
 
-	for (index_a, collider_a) in colliders.iter().enumerate() {
-		if collider_a.is_static { continue; }
-		let Some(bounds_a) = collider_a.tree.occupied_bounds() else { continue };
-		let world_bounds_a = aabb_of_transformed_aabb(&collider_a.transform, bounds_a.min().as_vec3(), bounds_a.end().as_vec3());
-		for index_b in bvh.collisions(&world_bounds_a) {
-			let collider_b = &colliders[index_b];
-			if collider_a.body == collider_b.body { continue; }
-			if !collider_b.is_static && index_b <= index_a { continue; }
+	for body_a in &dynamic_bodies {
+		let Some(body_tf_a) = scene.world_transform(body_a) else { continue };
+		let Some(body_tf_a_inv) = invert_unit_transform(&body_tf_a) else { continue };
 
-			let transform_a_in_b = collider_b.transform.inverse() * collider_a.transform;
-			for contact in get_collisions_between_tiles(collider_a.tree, collider_b.tree, &transform_a_in_b) {
-				let collision_1 = collider_b.transform * contact.0;
-				let collision_2 = collider_b.transform * contact.2;
-				detected.push(Collision {
-					part1: HalfCollision {
-						body_id: collider_a.body,
-						grid_id: collider_a.grid,
-						voxel_pos: collider_a.tile_origin + contact.4.as_ivec3(),
-						feature: contact.1,
-						collision: collision_1,
-						local_collision: collider_a.body_transform.inverse() * collision_1,
-					},
-					part2: HalfCollision {
-						body_id: collider_b.body,
-						grid_id: collider_b.grid,
-						voxel_pos: collider_b.tile_origin + contact.5.as_ivec3(),
-						feature: contact.3,
-						collision: collision_2,
-						local_collision: collider_b.body_transform.inverse() * collision_2,
-					},
+		scene.walk_subtree(body_a, body_tf_a, |grid_a, grid_tf_a| {
+			let Some((lo_a, hi_a)) = tile_scene.root_bounds(grid_a) else { return };
+
+			scene.overlap_box(&grid_tf_a, (lo_a, hi_a), |grid_b, grid_tf_b| {
+				let Some((body_b, _)) = scene.find_ancestor(grid_b, |e| rigid_bodies.contains(e)) else { return };
+				if body_b == body_a { return; }
+				let Ok(is_static_b) = rigid_bodies.get(body_b) else { return };
+				if !is_static_b && grid_b <= grid_a { return; }
+
+				let Some(body_tf_b) = scene.world_transform(body_b) else { return };
+				let Some(body_tf_b_inv) = invert_unit_transform(&body_tf_b) else { return };
+
+				tile_scene.for_each_overlapping_tile_pair(grid_a, &grid_tf_a, grid_b, &grid_tf_b, |tile_a, key_a, tile_b, key_b| {
+					let Ok(occ_a) = tiles.get(tile_a) else { return };
+					let Ok(occ_b) = tiles.get(tile_b) else { return };
+					if occ_a.tree.is_empty() || occ_b.tree.is_empty() { return; }
+
+					let tile_origin_a = key_a.region.min();
+					let tile_origin_b = key_b.region.min();
+					let tile_tf_a = grid_tf_a * Transform::from_translation(tile_origin_a.as_vec3());
+					let tile_tf_b = grid_tf_b * Transform::from_translation(tile_origin_b.as_vec3());
+					let transform_a_in_b = tile_tf_b.inverse() * tile_tf_a;
+
+					for contact in get_collisions_between_tiles(&occ_a.tree, &occ_b.tree, &transform_a_in_b) {
+						let collision_1 = tile_tf_b * contact.0;
+						let collision_2 = tile_tf_b * contact.2;
+						detected.push(Collision {
+							part1: HalfCollision {
+								body_id: body_a,
+								grid_id: grid_a,
+								voxel_pos: tile_origin_a + contact.4.as_ivec3(),
+								feature: contact.1,
+								collision: collision_1,
+								local_collision: body_tf_a_inv * collision_1,
+							},
+							part2: HalfCollision {
+								body_id: body_b,
+								grid_id: grid_b,
+								voxel_pos: tile_origin_b + contact.5.as_ivec3(),
+								feature: contact.3,
+								collision: collision_2,
+								local_collision: body_tf_b_inv * collision_2,
+							},
+						});
+					}
 				});
-			}
-		}
+			});
+		});
 	}
 
 	collisions.0 = detected;

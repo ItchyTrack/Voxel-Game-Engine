@@ -5,8 +5,9 @@ pub use camera_tiles::{CameraTileLoader, CameraTileSettings, CameraTiles, Freeze
 
 use bevy::app::{PluginGroup, PluginGroupBuilder};
 use bevy::prelude::*;
+use bile_scene::SceneNode;
 use bile_tiles::{TileDataPlugin, TileInstances, TileKey};
-use voxel_data::{VoxelDataPlugin, grid::Grid};
+use voxel_data::{VoxelDataPlugin, body::Body, grid::Grid};
 use voxel_gpu::GpuVoxelDataPlugin;
 use voxel_lightyear::VoxelLightyearPlugins;
 use voxel_mass::VoxelMassPlugin;
@@ -31,6 +32,8 @@ impl Plugin for VoxelTileSetupPlugin {
 		if !app.is_plugin_added::<TileDataPlugin>() {
 			app.add_plugins(TileDataPlugin);
 		}
+		app.register_required_components::<Body, SceneNode>();
+		app.register_required_components::<Grid, SceneNode>();
 		app.register_required_components::<Grid, TileInstances>();
 		app.add_message::<bile_components::ComponentResolved>()
 			.add_observer(place_tile)

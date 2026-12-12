@@ -1,7 +1,7 @@
 use bevy::ecs::entity::Entity;
 use voxel_gpu::wgpu_wrapper::WgpuWrapper;
 use rustc_hash::FxHashMap;
-use voxel_data::bvh;
+use bile_math::bvh;
 
 type GpuBindGroup = WgpuWrapper<wgpu::BindGroup>;
 type GpuBindGroupLayout = WgpuWrapper<wgpu::BindGroupLayout>;

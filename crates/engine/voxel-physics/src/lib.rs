@@ -165,6 +165,7 @@ impl Plugin for VoxelPhysicsPlugin {
 			.add_systems(
 				FixedUpdate,
 				(
+					bile_scene::update_scene_bvhs,
 					collision::chunk_requests::remove_stale_collision_requests,
 					collision::chunk_requests::ensure_wanted_chunks,
 					collision::chunk_requests::request_collision_chunks,

@@ -1,9 +1,7 @@
-use std::collections::HashSet;
-
 use bevy::ecs::component::ComponentIdFor;
 use bevy::ecs::query::QueryFilter;
 use bevy::ecs::system::SystemParam;
-use bevy::math::{IVec3, Quat, UVec3, Vec3};
+use bevy::math::{IVec3, UVec3, Vec3};
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
 use bevy_trait_query::RegisterExt;
@@ -13,9 +11,8 @@ use bile_data::{
 	simple::{self, api::{FulfillerAPI, SimpleFulfillerAPI}, diff::BileRegisterDiff},
 	streaming::api::{Requester, RequesterAPI, SimpleRequesterAPI, StreamId},
 };
-use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileClass, TileKey};
+use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileBvh, RegisterTileClass, TileKey, TileSceneQuery};
 use rustc_hash::{FxHashMap, FxHashSet};
-use voxel_data::bvh::BVH;
 use voxel_data::grid::{Grid, GridId};
 use voxel_sources::{Gathered, StreamGatherer, VoxelData, VoxelRegion, VoxelRequest, edit::VoxelEdit};
 use voxel_trees::grid_tree::{GridTree64, U16Cell};
@@ -253,6 +250,7 @@ impl Plugin for VoxelQueryPlugin {
 		app.world_mut().register_component::<OccupancyTileClass>();
 		app.world_mut().spawn((Name::new("OccupancyTileNode"), OccupancyTileNode::default()));
 		app.register_tile_class::<OccupancyTileClass>()
+			.register_tile_bvh::<With<OccupancyTileData>>()
 			.add_component_data::<OccupancyTile>()
 			.register_component_as::<dyn FulfillerAPI<OccupancyTile>, OccupancyTileNode>()
 			.register_diff_applier::<OccupancyTile, OccupancyTileNode>()
@@ -279,15 +277,8 @@ pub struct VoxelWorldQueryParam<'w, 's, GridFilter = ()>
 where
 	GridFilter: QueryFilter + 'static,
 {
-	grids: Query<'w, 's, (Entity, &'static Grid), GridFilter>,
-	tiles: Query<'w, 's, (&'static TileKey, &'static ChildOf, &'static OccupancyTileData, &'static GlobalTransform)>,
-}
-
-struct RaycastCandidate<'a> {
-	key: TileKey,
-	grid: GridId,
-	occupancy: &'a OccupancyTileData,
-	transform: Transform,
+	tile_scene: TileSceneQuery<'w, 's, With<OccupancyTileData>, (With<Grid>, GridFilter)>,
+	tiles: Query<'w, 's, &'static OccupancyTileData>,
 }
 
 impl<'w, 's, GridFilter> VoxelWorldQueryParam<'w, 's, GridFilter>
@@ -298,52 +289,21 @@ where
 		let direction = direction.normalize_or_zero();
 		if direction == Vec3::ZERO { return None; }
 
-		let selected_grids: HashSet<_> = self.grids.iter().map(|(entity, _)| entity).collect();
-		let candidates: Vec<_> = self.tiles.iter().filter_map(|(&key, child_of, occupancy, global)| {
-			let grid = child_of.parent();
-			if !selected_grids.contains(&grid) { return None; }
-			let transform = global.compute_transform();
-			if !transform.scale.abs_diff_eq(Vec3::ONE, 1e-5) { return None; }
-			Some(RaycastCandidate { key, grid, occupancy, transform })
-		}).collect();
-
-		let bounds = candidates.iter().enumerate().filter_map(|(index, candidate)| {
-			let bounds = candidate.occupancy.tree.occupied_bounds()?;
-			let lo = bounds.min().as_vec3();
-			let hi = bounds.end().as_vec3();
-			Some((index, voxel_data::aabb::aabb_of_transformed_aabb(&candidate.transform, lo, hi)))
-		}).collect();
-		let bvh = BVH::new(bounds);
-		let ray = Transform {
-			translation: origin,
-			rotation: Quat::from_rotation_arc(Vec3::Z, direction),
-			scale: Vec3::ONE,
-		};
 		let mut best: Option<VoxelWorldRaycastHit> = None;
-
-		for (index, bounds_distance) in bvh.raycast(&ray, max_distance) {
-			if best.is_some_and(|hit| bounds_distance > hit.distance) { break; }
-			let candidate = &candidates[index];
-			let inverse_rotation = candidate.transform.rotation.inverse();
-			let local_origin = inverse_rotation * (origin - candidate.transform.translation);
-			let local_direction = inverse_rotation * direction;
-			let local_ray = Transform {
-				translation: local_origin,
-				rotation: Quat::from_rotation_arc(Vec3::Z, local_direction),
-				scale: Vec3::ONE,
-			};
-			let Some((tile_voxel, normal, distance)) = candidate.occupancy.tree.raycast(&local_ray, max_distance) else { continue };
-			if best.is_some_and(|hit| hit.distance <= distance) { continue; }
-			let tile_origin = candidate.key.region.min();
-			best = Some(VoxelWorldRaycastHit {
-				grid: candidate.grid,
-				voxel_pos: tile_origin + tile_voxel.as_ivec3(),
-				normal: normal.as_ivec3(),
-				world_position: origin + direction * distance,
-				distance,
-			});
-		}
-
+		self.tile_scene.raycast(origin, direction, max_distance, |hit| {
+			let occupancy = self.tiles.get(hit.tile).ok()?;
+			let (tile_voxel, normal, distance) = occupancy.tree.raycast(&hit.tile_ray, hit.max_distance)?;
+			if best.is_none_or(|b| distance < b.distance) {
+				best = Some(VoxelWorldRaycastHit {
+					grid: hit.node,
+					voxel_pos: hit.tile_origin + tile_voxel.as_ivec3(),
+					normal: normal.as_ivec3(),
+					world_position: origin + direction * distance,
+					distance,
+				});
+			}
+			Some(distance)
+		});
 		best
 	}
 }

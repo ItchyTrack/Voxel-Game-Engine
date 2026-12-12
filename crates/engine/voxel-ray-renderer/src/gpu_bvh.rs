@@ -3,7 +3,7 @@ use bevy::math::Vec3;
 use bevy::transform::components::Transform;
 use voxel_gpu::wgpu_wrapper::WgpuWrapper;
 use rustc_hash::FxHashMap;
-use voxel_data::bvh;
+use bile_math::bvh;
 use voxel_data::voxels::VoxelTypeInfo;
 use wgpu::{util::DeviceExt, Device};
 

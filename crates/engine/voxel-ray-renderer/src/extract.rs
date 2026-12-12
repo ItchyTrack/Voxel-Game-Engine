@@ -10,9 +10,8 @@ use rustc_hash::FxHashMap;
 
 use crate::residency::{ResidentVoxels, ResidencyBuffers, ResidencyDirections};
 use crate::gpu_data::RayWorldGpuData;
+use bile_math::{BVH, aabb_of_transformed_aabb};
 use voxel_data::voxels::VoxelTypeInfo;
-use voxel_data::bvh::BVH;
-use voxel_data::aabb::aabb_of_transformed_aabb;
 use voxel_gpu::PackedBufferAllocation;
 
 use crate::direction_feedback::DirectionFeedback;
