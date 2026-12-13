@@ -2,13 +2,12 @@ use std::f32::consts::PI;
 use std::sync::OnceLock;
 
 use bevy::{math::DVec2, prelude::*};
+use bile_math::NonZeroRegion;
 use tracy_client::span;
-use tile_data::{chunk_of, chunk_origin};
-use tile_data::CHUNK_SIZE;
 
 use super::config::{
-	PLANET_RADIUS, PLANET_TILE_COUNT, TILE_BOUND_PADDING, TILE_INWARD_DEPTH, TILE_OUTWARD_HEIGHT,
-	TILE_SHAPE_EPSILON, VORONOI_NEIGHBORS,
+	PLANET_RADIUS, PLANET_TILE_COUNT, TILE_INWARD_DEPTH, TILE_OUTWARD_HEIGHT, TILE_SHAPE_EPSILON,
+	VORONOI_NEIGHBORS,
 };
 
 #[derive(Debug, Clone)]
@@ -26,7 +25,7 @@ pub(super) struct PlanetTile {
 	pub(super) axis_x: Vec3,
 	pub(super) axis_y: Vec3,
 	pub(super) halfspaces: Vec<Halfspace>,
-	pub(super) present_chunks: Vec<IVec3>,
+	pub(super) bounds: NonZeroRegion,
 }
 
 pub(super) fn planet_tiles() -> &'static [PlanetTile] {
@@ -71,8 +70,8 @@ fn build_planet_tiles() -> Vec<PlanetTile> {
 			.take(VORONOI_NEIGHBORS)
 			.map(|&(other, _)| voronoi_halfspace(normal, normals[other], axis_x, axis_y))
 			.collect();
-		let present_chunks = build_present_chunks(&halfspaces);
 		let active_halfspaces = remove_redundant_halfspaces(&halfspaces);
+		let bounds = build_tile_bounds(&active_halfspaces);
 
 		tiles.push(PlanetTile {
 			index,
@@ -81,7 +80,7 @@ fn build_planet_tiles() -> Vec<PlanetTile> {
 			axis_x,
 			axis_y,
 			halfspaces: active_halfspaces,
-			present_chunks,
+			bounds,
 		});
 	}
 
@@ -201,35 +200,19 @@ fn clip_affine_polygon(polygon: &mut Vec<DVec2>, normal: DVec2, offset: f64) {
 	*polygon = clipped;
 }
 
-fn build_present_chunks(halfspaces: &[Halfspace]) -> Vec<IVec3> {
+fn build_tile_bounds(halfspaces: &[Halfspace]) -> NonZeroRegion {
 	let (min_xy, max_xy) = voronoi_xy_bounds(halfspaces);
-	let min_voxel = IVec3::new(
-		min_xy.x.floor() as i32 - TILE_BOUND_PADDING,
-		min_xy.y.floor() as i32 - TILE_BOUND_PADDING,
+	let min = IVec3::new(
+		min_xy.x.floor() as i32,
+		min_xy.y.floor() as i32,
 		-TILE_INWARD_DEPTH,
 	);
-	let max_voxel_exclusive = IVec3::new(
-		max_xy.x.ceil() as i32 + TILE_BOUND_PADDING,
-		max_xy.y.ceil() as i32 + TILE_BOUND_PADDING,
+	let end = IVec3::new(
+		max_xy.x.ceil() as i32,
+		max_xy.y.ceil() as i32,
 		TILE_OUTWARD_HEIGHT,
 	);
-
-	let min_chunk = chunk_of(min_voxel);
-	let max_chunk = chunk_of(max_voxel_exclusive - IVec3::ONE);
-	let mut chunks = Vec::new();
-	for x in min_chunk.x..=max_chunk.x {
-		for y in min_chunk.y..=max_chunk.y {
-			for z in min_chunk.z..=max_chunk.z {
-				let chunk = IVec3::new(x, y, z);
-				if chunk_intersects_tile_shape(halfspaces, chunk) {
-					chunks.push(chunk);
-				}
-			}
-		}
-	}
-	chunks.sort_by_key(|c| (c.x, c.y, c.z));
-	chunks.dedup();
-	chunks
+	NonZeroRegion::from_min_end(min, end.max(min + IVec3::ONE)).unwrap()
 }
 
 fn voronoi_xy_bounds(halfspaces: &[Halfspace]) -> (Vec2, Vec2) {
@@ -288,30 +271,4 @@ fn clipped_voronoi_polygon(halfspaces: &[Halfspace], z: f32) -> Vec<Vec2> {
 		polygon = clipped;
 	}
 	polygon
-}
-
-pub(super) fn tile_has_chunk(tile: &PlanetTile, chunk: IVec3) -> bool {
-	tile.present_chunks
-		.binary_search_by_key(&(chunk.x, chunk.y, chunk.z), |c| (c.x, c.y, c.z))
-		.is_ok()
-}
-
-fn chunk_intersects_tile_shape(halfspaces: &[Halfspace], chunk: IVec3) -> bool {
-	let min = chunk_origin(chunk).as_vec3();
-	let max = (chunk_origin(chunk) + IVec3::splat(CHUNK_SIZE as i32)).as_vec3();
-	if max.z <= -TILE_INWARD_DEPTH as f32 || min.z >= TILE_OUTWARD_HEIGHT as f32 {
-		return false;
-	}
-
-	halfspaces.iter().all(|h| {
-		// If the furthest AABB vertex in a halfspace's direction is still
-		// outside, the whole chunk is outside. This is conservative, so it may
-		// keep a few edge chunks but will never crop a valid Voronoi cell.
-		let p = Vec3::new(
-			if h.normal.x >= 0.0 { max.x } else { min.x },
-			if h.normal.y >= 0.0 { max.y } else { min.y },
-			if h.normal.z >= 0.0 { max.z } else { min.z },
-		);
-		h.normal.dot(p) + h.offset >= -(CHUNK_SIZE as f32)
-	})
 }
