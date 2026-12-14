@@ -7,6 +7,7 @@ use bile_scene::NodeBounds;
 use tile_data::{CHUNK_SIZE, chunk_of, chunk_origin};
 use voxel_data::grid::Grid;
 
+#[derive(Component, Default)]
 pub struct CameraTiles;
 
 pub type CameraTileLoader = RegionLoaderComponent<CameraTiles>;

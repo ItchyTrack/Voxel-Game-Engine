@@ -58,6 +58,19 @@ fn decide_raster_components(
 #[derive(Default)]
 pub struct VoxelRasterRendererPlugin;
 
+pub struct VoxelRasterTilesPlugin<M: Component + 'static>(std::marker::PhantomData<fn() -> M>);
+
+impl<M: Component + 'static> Default for VoxelRasterTilesPlugin<M> {
+	fn default() -> Self { Self(std::marker::PhantomData) }
+}
+
+impl<M: Component> Plugin for VoxelRasterTilesPlugin<M> {
+	fn build(&self, app: &mut App) {
+		let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+		render_app.add_systems(ExtractSchedule, extract::extract_raster_scene::<M>);
+	}
+}
+
 impl Plugin for VoxelRasterRendererPlugin {
 	fn build(&self, app: &mut App) {
 		bevy::asset::embedded_asset!(app, "shaders/raster_voxel.slang");
@@ -80,7 +93,6 @@ impl Plugin for VoxelRasterRendererPlugin {
 		let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return; };
 		render_app
 			.add_render_command::<Opaque3d, render_node::DrawVoxelRasterCommands>()
-			.add_systems(ExtractSchedule, extract::extract_raster_scene)
 			.add_systems(
 				Render,
 				(

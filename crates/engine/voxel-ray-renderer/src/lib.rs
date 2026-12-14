@@ -65,6 +65,22 @@ fn decide_ray_components(
 #[derive(Default)]
 pub struct VoxelRayRendererPlugin;
 
+pub struct VoxelRayTilesPlugin<M: Component + 'static>(std::marker::PhantomData<fn() -> M>);
+
+impl<M: Component + 'static> Default for VoxelRayTilesPlugin<M> {
+	fn default() -> Self { Self(std::marker::PhantomData) }
+}
+
+impl<M: Component> Plugin for VoxelRayTilesPlugin<M> {
+	fn build(&self, app: &mut App) {
+		let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+		render_app.add_systems(
+			ExtractSchedule,
+			extract::extract_voxel_scene::<M>.after(direction_feedback::read_back_direction_masks),
+		);
+	}
+}
+
 fn configure_depth_texture_usage(mut cameras: Query<&mut Camera3d>) {
 	for mut camera in &mut cameras {
 		let mut usages = TextureUsages::from(camera.depth_texture_usages);
@@ -118,13 +134,7 @@ impl Plugin for VoxelRayRendererPlugin {
 		render_app
 			.insert_resource(render_stats)
 			.init_resource::<extract::ExtractedVoxelScenes>()
-			.add_systems(
-				ExtractSchedule,
-				(
-					direction_feedback::read_back_direction_masks,
-					extract::extract_voxel_scene,
-				).chain(),
-			)
+			.add_systems(ExtractSchedule, direction_feedback::read_back_direction_masks)
 			.add_systems(
 				Render,
 				render_node::prepare_voxel_view_bind_groups

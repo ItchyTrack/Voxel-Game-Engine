@@ -40,6 +40,19 @@ fn decide_marching_components(
 #[derive(Default)]
 pub struct VoxelMarchingRendererPlugin;
 
+pub struct VoxelMarchingTilesPlugin<M: 'static>(std::marker::PhantomData<fn() -> M>);
+
+impl<M: 'static> Default for VoxelMarchingTilesPlugin<M> {
+	fn default() -> Self { Self(std::marker::PhantomData) }
+}
+
+impl<M: Component> Plugin for VoxelMarchingTilesPlugin<M> {
+	fn build(&self, app: &mut App) {
+		let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+		render_app.add_systems(ExtractSchedule, extract::extract_marching_scene::<M>);
+	}
+}
+
 impl Plugin for VoxelMarchingRendererPlugin {
 	fn build(&self, app: &mut App) {
 		bevy::asset::embedded_asset!(app, "shaders/marching_cubes.slang");
@@ -62,7 +75,6 @@ impl Plugin for VoxelMarchingRendererPlugin {
 		render_app.world_mut().spawn((MarchingShader, SlangShader::new(shader)));
 		render_app
 			.add_render_command::<Opaque3d, render_node::DrawMarchingCommands>()
-			.add_systems(ExtractSchedule, extract::extract_marching_scene)
 			.add_systems(
 				Render,
 				(

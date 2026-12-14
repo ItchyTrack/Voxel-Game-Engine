@@ -53,11 +53,11 @@ fn in_frustum(frustum: &Frustum, min: UVec3, max: UVec3, transform: &Transform) 
 	frustum.intersects_obb(&aabb, &transform.compute_affine(), true, true)
 }
 
-pub fn extract_raster_scene(
+pub fn extract_raster_scene<M: Component>(
 	mut commands: Commands,
 	existing_scenes: Query<Entity, bevy::ecs::query::With<ExtractedRasterScene>>,
-	cameras: Extract<Query<(RenderEntity, &VoxelRasterCamera, &Camera, &Frustum)>>,
-	tiles: Extract<Query<(&RasterTileData, &GlobalTransform)>>,
+	cameras: Extract<Query<(RenderEntity, &Camera, &Frustum), bevy::ecs::query::With<VoxelRasterCamera>>>,
+	tiles: Extract<Query<(Entity, &RasterTileData, &GlobalTransform), bevy::ecs::query::With<M>>>,
 	world_gpu: Extract<Res<RasterWorldGpuData>>,
 ) {
 	for entity in &existing_scenes {
@@ -66,16 +66,15 @@ pub fn extract_raster_scene(
 
 	let world_gpu = world_gpu.lock();
 	let face_stride = std::mem::size_of::<crate::gpu_raster_mesh::MeshFace>() as u32;
-	for (render_entity, raster_camera, camera, frustum) in &cameras {
+	for (render_entity, camera, frustum) in &cameras {
 		if !camera.is_active { continue; }
 		let mut candidates = Vec::new();
-		for entity in &raster_camera.tiles_to_render {
-			let Ok((tile, tile_global)) = tiles.get(*entity) else { continue };
+		for (entity, tile, tile_global) in &tiles {
 			let scale = (1u32 << tile.voxel_lod) as f32;
 			let transform = tile_global.compute_transform() * Transform::from_scale(Vec3::splat(scale));
 			if !in_frustum(frustum, tile.bounds_min, tile.bounds_max, &transform) { continue; }
 			candidates.push(RenderItem {
-				entity: *entity,
+				entity,
 				faces: tile.faces.clone(),
 				voxel_data: tile.voxel_data.clone(),
 				face_count: tile.face_count,

@@ -1,6 +1,8 @@
 use bevy::camera::Camera;
-use bevy::ecs::resource::Resource;
+use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
+use bevy::ecs::query::With;
+use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Query, Res, ResMut};
 use bevy::math::Vec3;
 use bevy::render::sync_world::RenderEntity;
@@ -52,29 +54,28 @@ struct ResidencyCandidate<'a> {
 	directions: IncomingRayDirections,
 }
 
-pub fn extract_voxel_scene(
+pub fn extract_voxel_scene<M: Component>(
 	mut extracted_scenes: ResMut<ExtractedVoxelScenes>,
 	mut residency: ResMut<ResidencyBuffers>,
 	direction_feedback: Query<&DirectionFeedback>,
-	cameras: Extract<Query<(RenderEntity, &VoxelCamera, &Camera, &GlobalTransform)>>,
-	tiles: Extract<Query<(&RayTileData, &GlobalTransform)>>,
+	cameras: Extract<Query<(RenderEntity, &Camera, &GlobalTransform), With<VoxelCamera>>>,
+	tiles: Extract<Query<(Entity, &RayTileData, &GlobalTransform), With<M>>>,
 	world_gpu: Extract<Res<RayWorldGpuData>>,
 ) {
 	extracted_scenes.0.clear();
 
 	let mut views: Vec<(Entity, Vec<RenderItem>)> = Vec::new();
-	for (render_entity, voxel_camera, camera, global_transform) in cameras.iter() {
+	for (render_entity, camera, global_transform) in cameras.iter() {
 		if !camera.is_active { continue; }
 		let mut items = Vec::new();
-		for entity in &voxel_camera.tiles_to_render {
-			let Ok((tile, tile_global)) = tiles.get(*entity) else { continue };
+		for (entity, tile, tile_global) in tiles.iter() {
 			let scale = (1u32 << tile.voxel_lod) as f32;
 			let transform = tile_global.compute_transform() * Transform::from_scale(Vec3::splat(scale));
 			let placement = tile.placement;
 			let aabb = aabb_of_transformed_aabb(&transform, placement.bounds_min.as_vec3(), placement.bounds_max.as_vec3() + Vec3::ONE);
 			let tree_transform = transform * Transform::from_translation(placement.tree_root_pos.as_vec3());
 			items.push(RenderItem {
-				entity: *entity,
+				entity,
 				tree: tile.tree.clone(),
 				voxels: tile.voxels.clone(),
 				generation: tile.generation,

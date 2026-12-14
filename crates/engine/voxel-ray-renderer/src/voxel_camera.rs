@@ -1,6 +1,4 @@
-use bevy::ecs::{component::Component, entity::Entity};
+use bevy::ecs::component::Component;
 
-#[derive(Component, Debug, Clone, Default)]
-pub struct VoxelCamera {
-	pub tiles_to_render: Vec<Entity>,
-}
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct VoxelCamera;

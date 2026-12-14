@@ -39,27 +39,26 @@ struct RenderItem {
 	transform: Transform,
 }
 
-pub fn extract_marching_scene(
+pub fn extract_marching_scene<M: Component>(
 	mut commands: Commands,
 	existing: Query<Entity, With<ExtractedMarchingScene>>,
-	cameras: Extract<Query<(RenderEntity, &VoxelMarchingCamera, &Camera, &Frustum)>>,
-	tiles: Extract<Query<(&MarchingTileData, &GlobalTransform)>>,
+	cameras: Extract<Query<(RenderEntity, &Camera, &Frustum), With<VoxelMarchingCamera>>>,
+	tiles: Extract<Query<(Entity, &MarchingTileData, &GlobalTransform), With<M>>>,
 	world_gpu: Extract<Res<MarchingWorldGpuData>>,
 ) {
 	for entity in &existing { commands.entity(entity).remove::<ExtractedMarchingScene>(); }
 	let world_gpu = world_gpu.lock();
 	let triangle_stride = std::mem::size_of::<crate::marching_cubes::MarchingTriangle>() as u32;
-	for (render_entity, marching_camera, camera, frustum) in &cameras {
+	for (render_entity, camera, frustum) in &cameras {
 		if !camera.is_active { continue; }
 		let mut candidates = Vec::new();
-		for entity in &marching_camera.tiles_to_render {
-			let Ok((tile, tile_global)) = tiles.get(*entity) else { continue };
+		for (entity, tile, tile_global) in &tiles {
 			let scale = (1u32 << tile.voxel_lod) as f32;
 			let transform = tile_global.compute_transform() * Transform::from_scale(Vec3::splat(scale));
 			let aabb = Aabb::from_min_max(tile.bounds_min, tile.bounds_max);
 			if !frustum.intersects_obb(&aabb, &transform.compute_affine(), true, true) { continue; }
 			candidates.push(RenderItem {
-				entity: *entity,
+				entity,
 				vertices: tile.vertices.clone(),
 				vertex_count: tile.vertex_count,
 				transform,

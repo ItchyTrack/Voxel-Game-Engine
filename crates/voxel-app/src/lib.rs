@@ -36,6 +36,9 @@ use networking::network_server::NetworkServerPlugin;
 use scene::scene::ScenePlugin;
 use scene::skybox::SkyboxPlugin;
 use voxel_engine::{VoxelEngineMode, VoxelEnginePlugins};
+use voxel_marching_renderer::voxel_camera::VoxelMarchingCamera;
+use voxel_raster_renderer::voxel_camera::VoxelRasterCamera;
+use voxel_ray_renderer::voxel_camera::VoxelCamera;
 use scene::world_interaction::WorldInteractionPlugin;
 
 
@@ -221,6 +224,9 @@ fn tracy_layer(_app: &mut App) -> Option<bevy::log::BoxedLayer> {
 fn setup(mut commands: Commands) {
 	commands.spawn((
 		Camera3d::default(),
+		VoxelCamera,
+		VoxelRasterCamera,
+		VoxelMarchingCamera,
 		Projection::Perspective(PerspectiveProjection {
 			far: 100_000_000.0,
 			..default()
