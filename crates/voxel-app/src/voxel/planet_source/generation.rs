@@ -36,7 +36,7 @@ pub(super) fn build_planet_region<V: VoxelType>(
 	let _zone = span!("planet build region");
 	let tile = planet_tiles().get(tile_index)?;
 	let active_region = region.intersection(tile.bounds)?;
-	let step = 1i32 << lod as u32;
+	let step = 1i32.checked_shl(lod as u32)?;
 	let grid_min = (active_region.min() - region.min()).div_euclid(IVec3::splat(step));
 	let grid_max = (active_region.max() - region.min()).div_euclid(IVec3::splat(step));
 	let grid_origin = region.min() + grid_min * step;
@@ -108,10 +108,9 @@ fn for_each_region_box(
 	let extent_z = extent.z as i32;
 	if extent_x == 0 || extent_y == 0 || extent_z <= 0 { return; }
 
-	let sample_offset = step / 2;
-	let sample_base_z = origin.z as f32 + sample_offset as f32 + 0.5;
-	let slab_z0 = z_index(-TILE_INWARD_DEPTH as f32, sample_base_z, step, extent_z);
-	let slab_z1 = z_index(TILE_OUTWARD_HEIGHT as f32, sample_base_z, step, extent_z);
+	let (z0_base, z1_base) = cell_z_bases(origin.z, step);
+	let slab_z0 = z_index(-TILE_INWARD_DEPTH as f32, z0_base, step, extent_z);
+	let slab_z1 = z_index(TILE_OUTWARD_HEIGHT as f32, z1_base, step, extent_z);
 	if slab_z0 >= slab_z1 { return; }
 
 	let active_mask = if tile.halfspaces.len() == 64 {
@@ -125,7 +124,8 @@ fn for_each_region_box(
 		origin,
 		step,
 		extent_z,
-		sample_base_z,
+		z0_base,
+		z1_base,
 		0,
 		0,
 		extent_x,
@@ -136,6 +136,21 @@ fn for_each_region_box(
 		cancellation,
 		&mut push_box,
 	);
+}
+
+/// Returns `(z0_base, z1_base)` such that a cell `iz` spans `lod = 0` sample
+/// centers `[origin_z + iz * step + 0.5, origin_z + (iz + 1) * step - 0.5]`.
+/// At `step == 1`, both bases equal `origin_z as f32 + 0.5`.
+#[inline(always)]
+fn cell_z_bases(origin_z: i32, step: i32) -> (f32, f32) {
+	(origin_z as f32 + (step - 1) as f32 + 0.5, origin_z as f32 + 0.5)
+}
+
+#[inline(always)]
+fn axis_cell_range(origin: i32, start_cell: usize, cell_count: usize, step: i32) -> (f32, f32) {
+	let lo = (origin + start_cell as i32 * step) as f32 + 0.5;
+	let hi = (origin + (start_cell + cell_count) as i32 * step - 1) as f32 + 0.5;
+	(lo, hi)
 }
 
 #[inline(always)]
@@ -156,7 +171,8 @@ fn emit_region_boxes_recursive(
 	origin: IVec3,
 	step: i32,
 	extent_z: i32,
-	sample_base_z: f32,
+	z0_base: f32,
+	z1_base: f32,
 	bx: usize,
 	by: usize,
 	bw: usize,
@@ -169,11 +185,8 @@ fn emit_region_boxes_recursive(
 ) {
 	if clamp_z0 >= clamp_z1 || bw == 0 || bh == 0 || cancellation.is_cancelled() { return; }
 
-	let sample_offset = step / 2;
-	let x_lo = (origin.x + bx as i32 * step + sample_offset) as f32 + 0.5;
-	let x_hi = (origin.x + (bx + bw - 1) as i32 * step + sample_offset) as f32 + 0.5;
-	let y_lo = (origin.y + by as i32 * step + sample_offset) as f32 + 0.5;
-	let y_hi = (origin.y + (by + bh - 1) as i32 * step + sample_offset) as f32 + 0.5;
+	let (x_lo, x_hi) = axis_cell_range(origin.x, bx, bw, step);
+	let (y_lo, y_hi) = axis_cell_range(origin.y, by, bh, step);
 
 	let mut child_mask = active_mask;
 	let mut max_z0 = clamp_z0;
@@ -190,9 +203,9 @@ fn emit_region_boxes_recursive(
 
 		if h.normal.z > 1e-6 {
 			let bound_lo = (-TILE_SHAPE_EPSILON - base_max) / h.normal.z;
-			if z_index(bound_lo, sample_base_z, step, extent_z) >= clamp_z1 { return; }
+			if z_index(bound_lo, z0_base, step, extent_z) >= clamp_z1 { return; }
 			let bound_hi = (-TILE_SHAPE_EPSILON - base_min) / h.normal.z;
-			let z0_hi = z_index(bound_hi, sample_base_z, step, extent_z);
+			let z0_hi = z_index(bound_hi, z0_base, step, extent_z);
 			if z0_hi <= clamp_z0 {
 				child_mask &= !(1u64 << idx);
 			} else {
@@ -200,9 +213,9 @@ fn emit_region_boxes_recursive(
 			}
 		} else if h.normal.z < -1e-6 {
 			let bound_hi = (-TILE_SHAPE_EPSILON - base_max) / h.normal.z;
-			if z_index(bound_hi, sample_base_z, step, extent_z) <= clamp_z0 { return; }
+			if z_index(bound_hi, z1_base, step, extent_z) <= clamp_z0 { return; }
 			let bound_lo = (-TILE_SHAPE_EPSILON - base_min) / h.normal.z;
-			let z1_lo = z_index(bound_lo, sample_base_z, step, extent_z);
+			let z1_lo = z_index(bound_lo, z1_base, step, extent_z);
 			if z1_lo >= clamp_z1 {
 				child_mask &= !(1u64 << idx);
 			} else {
@@ -228,7 +241,8 @@ fn emit_region_boxes_recursive(
 			origin,
 			step,
 			extent_z,
-			sample_base_z,
+			z0_base,
+			z1_base,
 			bx,
 			by,
 			bw,
@@ -246,16 +260,16 @@ fn emit_region_boxes_recursive(
 	if bz < bz_end {
 		push_box(bx, by, bz as usize, bw, bh, (bz_end - bz) as usize);
 		split_and_recurse_xy(
-			tile, origin, step, extent_z, sample_base_z, bx, by, bw, bh,
+			tile, origin, step, extent_z, z0_base, z1_base, bx, by, bw, bh,
 			clamp_z0, bz, child_mask, cancellation, push_box,
 		);
 		split_and_recurse_xy(
-			tile, origin, step, extent_z, sample_base_z, bx, by, bw, bh,
+			tile, origin, step, extent_z, z0_base, z1_base, bx, by, bw, bh,
 			bz_end, clamp_z1, child_mask, cancellation, push_box,
 		);
 	} else {
 		split_and_recurse_xy(
-			tile, origin, step, extent_z, sample_base_z, bx, by, bw, bh,
+			tile, origin, step, extent_z, z0_base, z1_base, bx, by, bw, bh,
 			clamp_z0, clamp_z1, child_mask, cancellation, push_box,
 		);
 	}
@@ -266,7 +280,8 @@ fn split_and_recurse_xy(
 	origin: IVec3,
 	step: i32,
 	extent_z: i32,
-	sample_base_z: f32,
+	z0_base: f32,
+	z1_base: f32,
 	bx: usize,
 	by: usize,
 	bw: usize,
@@ -282,20 +297,20 @@ fn split_and_recurse_xy(
 		(true, true) => {
 			let w0 = split_size(bw);
 			let h0 = split_size(bh);
-			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by, w0, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
-			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx + w0, by, bw - w0, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
-			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by + h0, w0, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
-			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx + w0, by + h0, bw - w0, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, z0_base, z1_base, bx, by, w0, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, z0_base, z1_base, bx + w0, by, bw - w0, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, z0_base, z1_base, bx, by + h0, w0, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, z0_base, z1_base, bx + w0, by + h0, bw - w0, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
 		}
 		(true, false) => {
 			let w0 = split_size(bw);
-			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by, w0, bh, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
-			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx + w0, by, bw - w0, bh, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, z0_base, z1_base, bx, by, w0, bh, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, z0_base, z1_base, bx + w0, by, bw - w0, bh, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
 		}
 		(false, true) => {
 			let h0 = split_size(bh);
-			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by, bw, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
-			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by + h0, bw, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, z0_base, z1_base, bx, by, bw, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, z0_base, z1_base, bx, by + h0, bw, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
 		}
 		(false, false) => unreachable!(),
 	}
@@ -306,7 +321,8 @@ fn emit_leaf_block_boxes(
 	origin: IVec3,
 	step: i32,
 	extent_z: i32,
-	sample_base_z: f32,
+	z0_base: f32,
+	z1_base: f32,
 	bx: usize,
 	by: usize,
 	bw: usize,
@@ -316,10 +332,10 @@ fn emit_leaf_block_boxes(
 	active_mask: u64,
 	push_box: &mut impl FnMut(usize, usize, usize, usize, usize, usize),
 ) {
-	let sample_offset = step / 2;
-	let mut sample_x = [0.0f32; 16];
+	let mut x_lo = [0.0f32; 16];
+	let mut x_hi = [0.0f32; 16];
 	for lx in 0..bw {
-		sample_x[lx] = (origin.x + (bx + lx) as i32 * step + sample_offset) as f32 + 0.5;
+		(x_lo[lx], x_hi[lx]) = axis_cell_range(origin.x, bx + lx, 1, step);
 	}
 
 	let mut z0s = [clamp_z1; 256];
@@ -333,7 +349,7 @@ fn emit_leaf_block_boxes(
 	let mut max_z1 = i32::MIN;
 
 	'rows: for ly in 0..bh {
-		let sample_y = (origin.y + (by + ly) as i32 * step + sample_offset) as f32 + 0.5;
+		let (y_lo, y_hi) = axis_cell_range(origin.y, by + ly, 1, step);
 		min_z[..bw].fill(-TILE_INWARD_DEPTH as f32);
 		max_z[..bw].fill(TILE_OUTWARD_HEIGHT as f32);
 
@@ -342,6 +358,8 @@ fn emit_leaf_block_boxes(
 			let idx = bits.trailing_zeros() as usize;
 			bits &= bits - 1;
 			let h = &tile.halfspaces[idx];
+			let sample_x = if h.normal.x >= 0.0 { &x_hi[..bw] } else { &x_lo[..bw] };
+			let sample_y = if h.normal.y >= 0.0 { y_hi } else { y_lo };
 			let y_term = h.normal.y * sample_y;
 			// Keep the scalar arithmetic order: rounding here affects voxel ownership.
 			let base0 = h.normal.x * sample_x[0] + y_term + h.offset;
@@ -349,25 +367,25 @@ fn emit_leaf_block_boxes(
 			if h.normal.z > 1e-6 {
 				let bound0 = (-TILE_SHAPE_EPSILON - base0) / h.normal.z;
 				let bound1 = (-TILE_SHAPE_EPSILON - base1) / h.normal.z;
-				if z_index(bound0.min(bound1), sample_base_z, step, extent_z) >= clamp_z1 { continue 'rows; }
-				if z_index(bound0.max(bound1), sample_base_z, step, extent_z) <= clamp_z0 { continue; }
-				for (mz, &x) in min_z[..bw].iter_mut().zip(&sample_x[..bw]) {
+				if z_index(bound0.min(bound1), z0_base, step, extent_z) >= clamp_z1 { continue 'rows; }
+				if z_index(bound0.max(bound1), z0_base, step, extent_z) <= clamp_z0 { continue; }
+				for (mz, &x) in min_z[..bw].iter_mut().zip(sample_x) {
 					let base = h.normal.x * x + y_term + h.offset;
 					*mz = mz.max((-TILE_SHAPE_EPSILON - base) / h.normal.z);
 				}
 			} else if h.normal.z < -1e-6 {
 				let bound0 = (-TILE_SHAPE_EPSILON - base0) / h.normal.z;
 				let bound1 = (-TILE_SHAPE_EPSILON - base1) / h.normal.z;
-				if z_index(bound0.max(bound1), sample_base_z, step, extent_z) <= clamp_z0 { continue 'rows; }
-				if z_index(bound0.min(bound1), sample_base_z, step, extent_z) >= clamp_z1 { continue; }
-				for (mz, &x) in max_z[..bw].iter_mut().zip(&sample_x[..bw]) {
+				if z_index(bound0.max(bound1), z1_base, step, extent_z) <= clamp_z0 { continue 'rows; }
+				if z_index(bound0.min(bound1), z1_base, step, extent_z) >= clamp_z1 { continue; }
+				for (mz, &x) in max_z[..bw].iter_mut().zip(sample_x) {
 					let base = h.normal.x * x + y_term + h.offset;
 					*mz = mz.min((-TILE_SHAPE_EPSILON - base) / h.normal.z);
 				}
 			} else {
 				if base0.max(base1) < -TILE_SHAPE_EPSILON { continue 'rows; }
 				if base0.min(base1) >= -TILE_SHAPE_EPSILON { continue; }
-				for (mz, &x) in max_z[..bw].iter_mut().zip(&sample_x[..bw]) {
+				for (mz, &x) in max_z[..bw].iter_mut().zip(sample_x) {
 					let base = h.normal.x * x + y_term + h.offset;
 					if base < -TILE_SHAPE_EPSILON { *mz = f32::NEG_INFINITY; }
 				}
@@ -377,8 +395,8 @@ fn emit_leaf_block_boxes(
 		let row = ly * bw;
 		for lx in 0..bw {
 			if min_z[lx] >= max_z[lx] { continue; }
-			let z0 = z_index(min_z[lx], sample_base_z, step, extent_z).max(clamp_z0);
-			let z1 = z_index(max_z[lx], sample_base_z, step, extent_z).min(clamp_z1);
+			let z0 = z_index(min_z[lx], z0_base, step, extent_z).max(clamp_z0);
+			let z1 = z_index(max_z[lx], z1_base, step, extent_z).min(clamp_z1);
 			if z0 < z1 {
 				z0s[row + lx] = z0;
 				z1s[row + lx] = z1;
@@ -547,16 +565,15 @@ fn for_each_shape_column(
 	extent: UVec3,
 	mut visit: impl FnMut(i32, i32, i32, i32),
 ) {
-	let sample_offset = step / 2;
-	let sample_base_z = origin.z as f32 + sample_offset as f32 + 0.5;
-	for y in 0..extent.y as i32 {
-		let sample_y = (origin.y + y * step + sample_offset) as f32 + 0.5;
-		for x in 0..extent.x as i32 {
-			let sample_x = (origin.x + x * step + sample_offset) as f32 + 0.5;
+	let (z0_base, z1_base) = cell_z_bases(origin.z, step);
+	for y in 0..extent.y as usize {
+		let y_range = axis_cell_range(origin.y, y, 1, step);
+		for x in 0..extent.x as usize {
+			let x_range = axis_cell_range(origin.x, x, 1, step);
 			if let Some((z0, z1)) = column_shape_z_range(
-				tile, sample_x, sample_y, sample_base_z, extent.z as i32, step as f32,
+				tile, x_range, y_range, z0_base, z1_base, extent.z as i32, step as f32,
 			) {
-				visit(x, y, z0, z1);
+				visit(x as i32, y as i32, z0, z1);
 			}
 		}
 	}
@@ -564,9 +581,10 @@ fn for_each_shape_column(
 
 pub(super) fn column_shape_z_range(
 	tile: &PlanetTile,
-	sample_x: f32,
-	sample_y: f32,
-	sample_base_z: f32,
+	x_range: (f32, f32),
+	y_range: (f32, f32),
+	z0_base: f32,
+	z1_base: f32,
 	extent_z: i32,
 	step: f32,
 ) -> Option<(i32, i32)> {
@@ -574,6 +592,8 @@ pub(super) fn column_shape_z_range(
 	let mut max_sample_z = TILE_OUTWARD_HEIGHT as f32;
 
 	for h in &tile.halfspaces {
+		let sample_x = if h.normal.x >= 0.0 { x_range.1 } else { x_range.0 };
+		let sample_y = if h.normal.y >= 0.0 { y_range.1 } else { y_range.0 };
 		let base = h.normal.x * sample_x + h.normal.y * sample_y + h.offset;
 		if h.normal.z > 1e-6 {
 			min_sample_z = min_sample_z.max((-TILE_SHAPE_EPSILON - base) / h.normal.z);
@@ -585,7 +605,7 @@ pub(super) fn column_shape_z_range(
 		if min_sample_z >= max_sample_z { return None; }
 	}
 
-	let z0 = (((min_sample_z - sample_base_z) / step).ceil() as i32).clamp(0, extent_z);
-	let z1 = (((max_sample_z - sample_base_z) / step).ceil() as i32).clamp(0, extent_z);
+	let z0 = (((min_sample_z - z0_base) / step).ceil() as i32).clamp(0, extent_z);
+	let z1 = (((max_sample_z - z1_base) / step).ceil() as i32).clamp(0, extent_z);
 	(z0 < z1).then_some((z0, z1))
 }

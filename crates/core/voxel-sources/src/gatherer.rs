@@ -8,7 +8,6 @@ use rustc_hash::FxHashMap;
 struct Gathering<DT: DataType> {
 	stream: StreamId,
 	parts: Vec<DT::Data>,
-	// A part was older than up to date or the data changed before it was delivered
 	stale: bool,
 	finished: bool,
 	delivered: bool,
@@ -23,8 +22,7 @@ impl<DT: DataType> Gathering<DT> {
 pub enum Gathered<DT: DataType> {
 	/// Every part of the data, none of them stale.
 	Complete(DT::Params, Vec<DT::Data>),
-	/// The delivered data changed. The diff brings it up to date if there is one, otherwise it has to be requested
-	/// again with [`StreamGatherer::restart`].
+	/// The delivered data changed. The diff brings it up to date if there is one, otherwise it has to be requested again with [`StreamGatherer::restart`].
 	Dirty(DT::Params, Option<DT::Diff>),
 }
 
