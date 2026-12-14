@@ -101,84 +101,319 @@ fn for_each_region_box(
 	cancellation: &CancellationToken,
 	mut push_box: impl FnMut(usize, usize, usize, usize, usize, usize),
 ) {
+	assert!(tile.halfspaces.len() <= 64, "planet tile has more than 64 halfspaces");
 	let extent_x = extent.x as usize;
 	let extent_y = extent.y as usize;
 	let extent_z = extent.z as i32;
-	let mut z0s = vec![extent_z; extent_x * extent_y];
-	let mut z1s = vec![0i32; extent_x * extent_y];
-	let mut region_non_empty = 0usize;
-	let mut region_min_z0 = i32::MAX;
-	let mut region_max_z0 = i32::MIN;
-	let mut region_min_z1 = i32::MAX;
-	let mut region_max_z1 = i32::MIN;
+	if extent_x == 0 || extent_y == 0 || extent_z <= 0 { return; }
 
-	for_each_shape_column(tile, origin, step, extent, |x, y, z0, z1| {
-		let idx = x as usize + y as usize * extent_x;
-		z0s[idx] = z0;
-		z1s[idx] = z1;
-		region_non_empty += 1;
-		region_min_z0 = region_min_z0.min(z0);
-		region_max_z0 = region_max_z0.max(z0);
-		region_min_z1 = region_min_z1.min(z1);
-		region_max_z1 = region_max_z1.max(z1);
-	});
+	let sample_offset = step / 2;
+	let sample_base_z = origin.z as f32 + sample_offset as f32 + 0.5;
+	let slab_z0 = z_index(-TILE_INWARD_DEPTH as f32, sample_base_z, step, extent_z);
+	let slab_z1 = z_index(TILE_OUTWARD_HEIGHT as f32, sample_base_z, step, extent_z);
+	if slab_z0 >= slab_z1 { return; }
 
-	if region_non_empty == 0 || cancellation.is_cancelled() { return; }
+	let active_mask = if tile.halfspaces.len() == 64 {
+		u64::MAX
+	} else {
+		(1u64 << tile.halfspaces.len()) - 1
+	};
 
-	if region_non_empty == extent_x * extent_y && region_min_z0 == region_max_z0 && region_min_z1 == region_max_z1 {
-		push_box(0, 0, region_min_z0 as usize, extent_x, extent_y, (region_min_z1 - region_min_z0) as usize);
+	emit_region_boxes_recursive(
+		tile,
+		origin,
+		step,
+		extent_z,
+		sample_base_z,
+		0,
+		0,
+		extent_x,
+		extent_y,
+		slab_z0,
+		slab_z1,
+		active_mask,
+		cancellation,
+		&mut push_box,
+	);
+}
+
+#[inline(always)]
+fn z_index(z: f32, sample_base_z: f32, step: i32, extent_z: i32) -> i32 {
+	(((z - sample_base_z) / step as f32).ceil() as i32).clamp(0, extent_z)
+}
+
+fn split_size(size: usize) -> usize {
+	let mut half = 16;
+	while half * 2 < size {
+		half *= 2;
+	}
+	half
+}
+
+fn emit_region_boxes_recursive(
+	tile: &PlanetTile,
+	origin: IVec3,
+	step: i32,
+	extent_z: i32,
+	sample_base_z: f32,
+	bx: usize,
+	by: usize,
+	bw: usize,
+	bh: usize,
+	clamp_z0: i32,
+	clamp_z1: i32,
+	active_mask: u64,
+	cancellation: &CancellationToken,
+	push_box: &mut impl FnMut(usize, usize, usize, usize, usize, usize),
+) {
+	if clamp_z0 >= clamp_z1 || bw == 0 || bh == 0 || cancellation.is_cancelled() { return; }
+
+	let sample_offset = step / 2;
+	let x_lo = (origin.x + bx as i32 * step + sample_offset) as f32 + 0.5;
+	let x_hi = (origin.x + (bx + bw - 1) as i32 * step + sample_offset) as f32 + 0.5;
+	let y_lo = (origin.y + by as i32 * step + sample_offset) as f32 + 0.5;
+	let y_hi = (origin.y + (by + bh - 1) as i32 * step + sample_offset) as f32 + 0.5;
+
+	let mut child_mask = active_mask;
+	let mut max_z0 = clamp_z0;
+	let mut min_z1 = clamp_z1;
+	let mut bits = active_mask;
+	while bits != 0 {
+		let idx = bits.trailing_zeros() as usize;
+		bits &= bits - 1;
+		let h = &tile.halfspaces[idx];
+		let (x_min, x_max) = if h.normal.x >= 0.0 { (x_lo, x_hi) } else { (x_hi, x_lo) };
+		let (y_min, y_max) = if h.normal.y >= 0.0 { (y_lo, y_hi) } else { (y_hi, y_lo) };
+		let base_max = h.normal.x * x_max + h.normal.y * y_max + h.offset;
+		let base_min = h.normal.x * x_min + h.normal.y * y_min + h.offset;
+
+		if h.normal.z > 1e-6 {
+			let bound_lo = (-TILE_SHAPE_EPSILON - base_max) / h.normal.z;
+			if z_index(bound_lo, sample_base_z, step, extent_z) >= clamp_z1 { return; }
+			let bound_hi = (-TILE_SHAPE_EPSILON - base_min) / h.normal.z;
+			let z0_hi = z_index(bound_hi, sample_base_z, step, extent_z);
+			if z0_hi <= clamp_z0 {
+				child_mask &= !(1u64 << idx);
+			} else {
+				max_z0 = max_z0.max(z0_hi);
+			}
+		} else if h.normal.z < -1e-6 {
+			let bound_hi = (-TILE_SHAPE_EPSILON - base_max) / h.normal.z;
+			if z_index(bound_hi, sample_base_z, step, extent_z) <= clamp_z0 { return; }
+			let bound_lo = (-TILE_SHAPE_EPSILON - base_min) / h.normal.z;
+			let z1_lo = z_index(bound_lo, sample_base_z, step, extent_z);
+			if z1_lo >= clamp_z1 {
+				child_mask &= !(1u64 << idx);
+			} else {
+				min_z1 = min_z1.min(z1_lo);
+			}
+		} else if base_max < -TILE_SHAPE_EPSILON {
+			return;
+		} else if base_min >= -TILE_SHAPE_EPSILON {
+			child_mask &= !(1u64 << idx);
+		} else {
+			min_z1 = clamp_z0;
+		}
+	}
+
+	if child_mask == 0 {
+		push_box(bx, by, clamp_z0 as usize, bw, bh, (clamp_z1 - clamp_z0) as usize);
 		return;
 	}
 
-	for by in (0..extent_y).step_by(16) {
-		let bh = (extent_y - by).min(16);
-		for bx in (0..extent_x).step_by(16) {
-			if cancellation.is_cancelled() { return; }
-			let bw = (extent_x - bx).min(16);
-			let mut non_empty = 0usize;
-			let mut min_z0 = i32::MAX;
-			let mut max_z0 = i32::MIN;
-			let mut min_z1 = i32::MAX;
-			let mut max_z1 = i32::MIN;
-			for y in by..by + bh {
-				let row = y * extent_x;
-				for x in bx..bx + bw {
-					let z0 = z0s[row + x];
-					let z1 = z1s[row + x];
-					if z0 < z1 {
-						non_empty += 1;
-						min_z0 = min_z0.min(z0);
-						max_z0 = max_z0.max(z0);
-						min_z1 = min_z1.min(z1);
-						max_z1 = max_z1.max(z1);
-					}
+	if bw <= 16 && bh <= 16 {
+		emit_leaf_block_boxes(
+			tile,
+			origin,
+			step,
+			extent_z,
+			sample_base_z,
+			bx,
+			by,
+			bw,
+			bh,
+			clamp_z0,
+			clamp_z1,
+			child_mask,
+			push_box,
+		);
+		return;
+	}
+
+	let bz = (max_z0 + 15) & !15;
+	let bz_end = min_z1 & !15;
+	if bz < bz_end {
+		push_box(bx, by, bz as usize, bw, bh, (bz_end - bz) as usize);
+		split_and_recurse_xy(
+			tile, origin, step, extent_z, sample_base_z, bx, by, bw, bh,
+			clamp_z0, bz, child_mask, cancellation, push_box,
+		);
+		split_and_recurse_xy(
+			tile, origin, step, extent_z, sample_base_z, bx, by, bw, bh,
+			bz_end, clamp_z1, child_mask, cancellation, push_box,
+		);
+	} else {
+		split_and_recurse_xy(
+			tile, origin, step, extent_z, sample_base_z, bx, by, bw, bh,
+			clamp_z0, clamp_z1, child_mask, cancellation, push_box,
+		);
+	}
+}
+
+fn split_and_recurse_xy(
+	tile: &PlanetTile,
+	origin: IVec3,
+	step: i32,
+	extent_z: i32,
+	sample_base_z: f32,
+	bx: usize,
+	by: usize,
+	bw: usize,
+	bh: usize,
+	clamp_z0: i32,
+	clamp_z1: i32,
+	active_mask: u64,
+	cancellation: &CancellationToken,
+	push_box: &mut impl FnMut(usize, usize, usize, usize, usize, usize),
+) {
+	if clamp_z0 >= clamp_z1 || cancellation.is_cancelled() { return; }
+	match (bw > 16, bh > 16) {
+		(true, true) => {
+			let w0 = split_size(bw);
+			let h0 = split_size(bh);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by, w0, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx + w0, by, bw - w0, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by + h0, w0, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx + w0, by + h0, bw - w0, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+		}
+		(true, false) => {
+			let w0 = split_size(bw);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by, w0, bh, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx + w0, by, bw - w0, bh, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+		}
+		(false, true) => {
+			let h0 = split_size(bh);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by, bw, h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+			emit_region_boxes_recursive(tile, origin, step, extent_z, sample_base_z, bx, by + h0, bw, bh - h0, clamp_z0, clamp_z1, active_mask, cancellation, push_box);
+		}
+		(false, false) => unreachable!(),
+	}
+}
+
+fn emit_leaf_block_boxes(
+	tile: &PlanetTile,
+	origin: IVec3,
+	step: i32,
+	extent_z: i32,
+	sample_base_z: f32,
+	bx: usize,
+	by: usize,
+	bw: usize,
+	bh: usize,
+	clamp_z0: i32,
+	clamp_z1: i32,
+	active_mask: u64,
+	push_box: &mut impl FnMut(usize, usize, usize, usize, usize, usize),
+) {
+	let sample_offset = step / 2;
+	let mut sample_x = [0.0f32; 16];
+	for lx in 0..bw {
+		sample_x[lx] = (origin.x + (bx + lx) as i32 * step + sample_offset) as f32 + 0.5;
+	}
+
+	let mut z0s = [clamp_z1; 256];
+	let mut z1s = [clamp_z0; 256];
+	let mut min_z = [0.0f32; 16];
+	let mut max_z = [0.0f32; 16];
+	let mut non_empty = 0usize;
+	let mut min_z0 = i32::MAX;
+	let mut max_z0 = i32::MIN;
+	let mut min_z1 = i32::MAX;
+	let mut max_z1 = i32::MIN;
+
+	'rows: for ly in 0..bh {
+		let sample_y = (origin.y + (by + ly) as i32 * step + sample_offset) as f32 + 0.5;
+		min_z[..bw].fill(-TILE_INWARD_DEPTH as f32);
+		max_z[..bw].fill(TILE_OUTWARD_HEIGHT as f32);
+
+		let mut bits = active_mask;
+		while bits != 0 {
+			let idx = bits.trailing_zeros() as usize;
+			bits &= bits - 1;
+			let h = &tile.halfspaces[idx];
+			let y_term = h.normal.y * sample_y;
+			// Keep the scalar arithmetic order: rounding here affects voxel ownership.
+			let base0 = h.normal.x * sample_x[0] + y_term + h.offset;
+			let base1 = h.normal.x * sample_x[bw - 1] + y_term + h.offset;
+			if h.normal.z > 1e-6 {
+				let bound0 = (-TILE_SHAPE_EPSILON - base0) / h.normal.z;
+				let bound1 = (-TILE_SHAPE_EPSILON - base1) / h.normal.z;
+				if z_index(bound0.min(bound1), sample_base_z, step, extent_z) >= clamp_z1 { continue 'rows; }
+				if z_index(bound0.max(bound1), sample_base_z, step, extent_z) <= clamp_z0 { continue; }
+				for (mz, &x) in min_z[..bw].iter_mut().zip(&sample_x[..bw]) {
+					let base = h.normal.x * x + y_term + h.offset;
+					*mz = mz.max((-TILE_SHAPE_EPSILON - base) / h.normal.z);
 				}
-			}
-			if non_empty == 0 { continue; }
-			if non_empty == bw * bh && min_z0 == max_z0 && min_z1 == max_z1 {
-				push_box(bx, by, min_z0 as usize, bw, bh, (min_z1 - min_z0) as usize);
-				continue;
-			}
-			let bz = if non_empty == bw * bh { (max_z0 + 15) & !15 } else { extent_z };
-			let bz_end = if non_empty == bw * bh { min_z1 & !15 } else { 0 };
-			if bz < bz_end {
-				push_box(bx, by, bz as usize, bw, bh, (bz_end - bz) as usize);
-				for sy in (by..by + bh).step_by(4) {
-					let sh = (by + bh - sy).min(4);
-					for sx in (bx..bx + bw).step_by(4) {
-						let sw = (bx + bw - sx).min(4);
-						emit_subblock_band(&z0s, &z1s, extent_x, sx, sy, sw, sh, 0, bz, &mut push_box);
-						emit_subblock_band(&z0s, &z1s, extent_x, sx, sy, sw, sh, bz_end, extent_z, &mut push_box);
-					}
+			} else if h.normal.z < -1e-6 {
+				let bound0 = (-TILE_SHAPE_EPSILON - base0) / h.normal.z;
+				let bound1 = (-TILE_SHAPE_EPSILON - base1) / h.normal.z;
+				if z_index(bound0.max(bound1), sample_base_z, step, extent_z) <= clamp_z0 { continue 'rows; }
+				if z_index(bound0.min(bound1), sample_base_z, step, extent_z) >= clamp_z1 { continue; }
+				for (mz, &x) in max_z[..bw].iter_mut().zip(&sample_x[..bw]) {
+					let base = h.normal.x * x + y_term + h.offset;
+					*mz = mz.min((-TILE_SHAPE_EPSILON - base) / h.normal.z);
 				}
 			} else {
-				for sy in (by..by + bh).step_by(4) {
-					let sh = (by + bh - sy).min(4);
-					for sx in (bx..bx + bw).step_by(4) {
-						let sw = (bx + bw - sx).min(4);
-						emit_subblock_band(&z0s, &z1s, extent_x, sx, sy, sw, sh, 0, extent_z, &mut push_box);
-					}
+				if base0.max(base1) < -TILE_SHAPE_EPSILON { continue 'rows; }
+				if base0.min(base1) >= -TILE_SHAPE_EPSILON { continue; }
+				for (mz, &x) in max_z[..bw].iter_mut().zip(&sample_x[..bw]) {
+					let base = h.normal.x * x + y_term + h.offset;
+					if base < -TILE_SHAPE_EPSILON { *mz = f32::NEG_INFINITY; }
 				}
+			}
+		}
+
+		let row = ly * bw;
+		for lx in 0..bw {
+			if min_z[lx] >= max_z[lx] { continue; }
+			let z0 = z_index(min_z[lx], sample_base_z, step, extent_z).max(clamp_z0);
+			let z1 = z_index(max_z[lx], sample_base_z, step, extent_z).min(clamp_z1);
+			if z0 < z1 {
+				z0s[row + lx] = z0;
+				z1s[row + lx] = z1;
+				non_empty += 1;
+				min_z0 = min_z0.min(z0);
+				max_z0 = max_z0.max(z0);
+				min_z1 = min_z1.min(z1);
+				max_z1 = max_z1.max(z1);
+			}
+		}
+	}
+
+	if non_empty == 0 { return; }
+	if non_empty == bw * bh && min_z0 == max_z0 && min_z1 == max_z1 {
+		push_box(bx, by, min_z0 as usize, bw, bh, (min_z1 - min_z0) as usize);
+		return;
+	}
+	let bz = if non_empty == bw * bh { (max_z0 + 15) & !15 } else { clamp_z1 };
+	let bz_end = if non_empty == bw * bh { min_z1 & !15 } else { clamp_z0 };
+	let mut emit_box = |lx, ly, z, w, h, d| push_box(bx + lx, by + ly, z, w, h, d);
+	if bz < bz_end {
+		emit_box(0, 0, bz as usize, bw, bh, (bz_end - bz) as usize);
+		for sy in (0..bh).step_by(4) {
+			let sh = (bh - sy).min(4);
+			for sx in (0..bw).step_by(4) {
+				let sw = (bw - sx).min(4);
+				emit_subblock_band(&z0s, &z1s, bw, sx, sy, sw, sh, clamp_z0, bz, &mut emit_box);
+				emit_subblock_band(&z0s, &z1s, bw, sx, sy, sw, sh, bz_end, clamp_z1, &mut emit_box);
+			}
+		}
+	} else {
+		for sy in (0..bh).step_by(4) {
+			let sh = (bh - sy).min(4);
+			for sx in (0..bw).step_by(4) {
+				let sw = (bw - sx).min(4);
+				emit_subblock_band(&z0s, &z1s, bw, sx, sy, sw, sh, clamp_z0, clamp_z1, &mut emit_box);
 			}
 		}
 	}
@@ -306,112 +541,17 @@ fn for_each_shape_column(
 	extent: UVec3,
 	mut visit: impl FnMut(i32, i32, i32, i32),
 ) {
-	// Coarse LODs or small regions have too few columns to benefit from row setup.
-	if extent.x <= 4 && extent.y <= 4 {
-		let sample_offset = step / 2;
-		let sample_base_z = origin.z as f32 + sample_offset as f32 + 0.5;
-		for y in 0..extent.y as i32 {
-			let sample_y = (origin.y + y * step + sample_offset) as f32 + 0.5;
-			for x in 0..extent.x as i32 {
-				let sample_x = (origin.x + x * step + sample_offset) as f32 + 0.5;
-				if let Some((z0, z1)) = column_shape_z_range(
-					tile, sample_x, sample_y, sample_base_z, extent.z as i32, step as f32,
-				) {
-					visit(x, y, z0, z1);
-				}
-			}
-		}
-	} else {
-		for_each_shape_column_batched(tile, origin, step, extent, visit);
-	}
-}
-
-fn for_each_shape_column_batched(
-	tile: &PlanetTile,
-	origin: IVec3,
-	step: i32,
-	extent: UVec3,
-	mut visit: impl FnMut(i32, i32, i32, i32),
-) {
-	let extent_x = extent.x as usize;
-	let extent_y = extent.y as usize;
-	let extent_z = extent.z as i32;
 	let sample_offset = step / 2;
 	let sample_base_z = origin.z as f32 + sample_offset as f32 + 0.5;
-	let z_index = |z: f32| {
-		(((z - sample_base_z) / step as f32).ceil() as i32).clamp(0, extent_z)
-	};
-	let slab_z0 = z_index(-TILE_INWARD_DEPTH as f32);
-	let slab_z1 = z_index(TILE_OUTWARD_HEIGHT as f32);
-	if slab_z0 >= slab_z1 { return; }
-
-	let sample_x: Vec<f32> = (0..extent_x)
-		.map(|x| (origin.x + x as i32 * step + sample_offset) as f32 + 0.5)
-		.collect();
-
-	// Reject empty regions using the furthest sampled corner of each halfspace.
-	let sample_y0 = (origin.y + sample_offset) as f32 + 0.5;
-	let sample_y1 = (origin.y + (extent_y as i32 - 1) * step + sample_offset) as f32 + 0.5;
-	for h in &tile.halfspaces {
-		let x = if h.normal.x >= 0.0 { sample_x[extent_x - 1] } else { sample_x[0] };
-		let y = if h.normal.y >= 0.0 { sample_y1 } else { sample_y0 };
-		let base = h.normal.x * x + h.normal.y * y + h.offset;
-		if h.normal.z > 1e-6 {
-			if z_index((-TILE_SHAPE_EPSILON - base) / h.normal.z) >= slab_z1 { return; }
-		} else if h.normal.z < -1e-6 {
-			if z_index((-TILE_SHAPE_EPSILON - base) / h.normal.z) <= slab_z0 { return; }
-		} else if base < -TILE_SHAPE_EPSILON {
-			return;
-		}
-	}
-
-	let mut min_z = vec![0.0f32; extent_x];
-	let mut max_z = vec![0.0f32; extent_x];
-
-	'rows: for y in 0..extent_y {
-		let sample_y = (origin.y + y as i32 * step + sample_offset) as f32 + 0.5;
-		min_z.fill(-TILE_INWARD_DEPTH as f32);
-		max_z.fill(TILE_OUTWARD_HEIGHT as f32);
-
-		// Row endpoints bound every column, so many planes need no per-column work.
-		for h in &tile.halfspaces {
-			let y_term = h.normal.y * sample_y;
-			// Keep the scalar arithmetic order: rounding here affects voxel ownership.
-			let base0 = h.normal.x * sample_x[0] + y_term + h.offset;
-			let base1 = h.normal.x * sample_x[extent_x - 1] + y_term + h.offset;
-			if h.normal.z > 1e-6 {
-				let bound0 = (-TILE_SHAPE_EPSILON - base0) / h.normal.z;
-				let bound1 = (-TILE_SHAPE_EPSILON - base1) / h.normal.z;
-				if z_index(bound0.min(bound1)) >= slab_z1 { continue 'rows; }
-				if z_index(bound0.max(bound1)) <= slab_z0 { continue; }
-				for (min_z, &x) in min_z.iter_mut().zip(&sample_x) {
-					let base = h.normal.x * x + y_term + h.offset;
-					*min_z = min_z.max((-TILE_SHAPE_EPSILON - base) / h.normal.z);
-				}
-			} else if h.normal.z < -1e-6 {
-				let bound0 = (-TILE_SHAPE_EPSILON - base0) / h.normal.z;
-				let bound1 = (-TILE_SHAPE_EPSILON - base1) / h.normal.z;
-				if z_index(bound0.max(bound1)) <= slab_z0 { continue 'rows; }
-				if z_index(bound0.min(bound1)) >= slab_z1 { continue; }
-				for (max_z, &x) in max_z.iter_mut().zip(&sample_x) {
-					let base = h.normal.x * x + y_term + h.offset;
-					*max_z = max_z.min((-TILE_SHAPE_EPSILON - base) / h.normal.z);
-				}
-			} else {
-				if base0.max(base1) < -TILE_SHAPE_EPSILON { continue 'rows; }
-				if base0.min(base1) >= -TILE_SHAPE_EPSILON { continue; }
-				for (max_z, &x) in max_z.iter_mut().zip(&sample_x) {
-					let base = h.normal.x * x + y_term + h.offset;
-					if base < -TILE_SHAPE_EPSILON { *max_z = f32::NEG_INFINITY; }
-				}
+	for y in 0..extent.y as i32 {
+		let sample_y = (origin.y + y * step + sample_offset) as f32 + 0.5;
+		for x in 0..extent.x as i32 {
+			let sample_x = (origin.x + x * step + sample_offset) as f32 + 0.5;
+			if let Some((z0, z1)) = column_shape_z_range(
+				tile, sample_x, sample_y, sample_base_z, extent.z as i32, step as f32,
+			) {
+				visit(x, y, z0, z1);
 			}
-		}
-
-		for x in 0..extent_x {
-			if min_z[x] >= max_z[x] { continue; }
-			let z0 = z_index(min_z[x]);
-			let z1 = z_index(max_z[x]);
-			if z0 < z1 { visit(x as i32, y as i32, z0, z1); }
 		}
 	}
 }
