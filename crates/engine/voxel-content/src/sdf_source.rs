@@ -18,7 +18,7 @@ use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_origin, chunk_region, chunks_in};
+use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
 use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
@@ -157,13 +157,13 @@ impl SdfSource {
 		self.bindings.get(&grid).cloned()
 	}
 
-	fn might_intersect_region(binding: &SdfGrid, region: NonZeroRegion) -> bool {
-		let Some((bounds_min, bounds_max)) = binding.sdf.bounds() else { return true };
+	fn active_region(binding: &SdfGrid, region: NonZeroRegion) -> Option<NonZeroRegion> {
+		let Some((bounds_min, bounds_max)) = binding.sdf.bounds() else { return Some(region); };
 		if !bounds_min.cmplt(bounds_max).all() {
-			return false;
+			return None;
 		}
-		let (region_min, region_max) = (region.min().as_vec3(), region.end().as_vec3());
-		region_min.cmplt(bounds_max).all() && region_max.cmpgt(bounds_min).all()
+		let bounds_region = NonZeroRegion::from_min_end(bounds_min.floor().as_ivec3(), bounds_max.ceil().as_ivec3())?;
+		region.intersection(chunk_aligned(bounds_region))
 	}
 
 	fn mark_in_flight_dirty(&mut self, grid: GridId, region: NonZeroRegion, tick: u64) {
@@ -195,11 +195,22 @@ impl SdfSource {
 	}
 }
 
-fn build_sdf_chunk(binding: &SdfGrid, chunk: IVec3, step: u32, voxel: VoxelRef<'_>, cancellation: &CancellationToken) -> Option<Voxels> {
-	let sample_radius = sample_radius(binding.options, step);
+fn build_sdf_region(
+	binding: &SdfGrid,
+	region: NonZeroRegion,
+	active_region: NonZeroRegion,
+	lod: u8,
+	voxel: VoxelRef<'_>,
+	negative_areas: &[NonZeroRegion],
+	cancellation: &CancellationToken,
+) -> Option<Voxels> {
+	let step = step_for_lod(lod)?;
+	let step_i32 = i32::try_from(step).ok()?;
 	let step_f32 = step as f32;
-	let chunk_extent = IVec3::splat(CHUNK_SIZE as i32 / step as i32);
-	let origin = chunk_origin(chunk).as_vec3();
+	let sample_radius = sample_radius(binding.options, step);
+	let grid_min = (active_region.min() - region.min()).div_euclid(IVec3::splat(step_i32));
+	let grid_max = (active_region.max() - region.min()).div_euclid(IVec3::splat(step_i32));
+	let origin = region.min().as_vec3();
 	let local_sdf = |p: Vec3| {
 		if cancellation.is_cancelled() {
 			f32::MAX
@@ -209,13 +220,30 @@ fn build_sdf_chunk(binding: &SdfGrid, chunk: IVec3, step: u32, voxel: VoxelRef<'
 	};
 	let mut voxels = Voxels::new_with_type(voxel.type_info());
 	voxels.apply_sdf(
-		Vec3::ZERO,
-		chunk_extent.as_vec3(),
+		grid_min.as_vec3(),
+		(grid_max + IVec3::ONE).as_vec3(),
 		&local_sdf,
 		IVec2::splat(9),
 		8,
 		voxel,
 	);
+	if cancellation.is_cancelled() {
+		return None;
+	}
+	let max_grid = UVec3::new(
+		region.size().x.div_ceil(step),
+		region.size().y.div_ceil(step),
+		region.size().z.div_ceil(step),
+	).as_ivec3();
+	let sample_origin = region.min() + IVec3::splat(step_i32 / 2);
+	for &neg in negative_areas {
+		if cancellation.is_cancelled() { return None; }
+		let lo = (neg.min() - sample_origin + IVec3::splat(step_i32 - 1)).div_euclid(IVec3::splat(step_i32)).max(IVec3::ZERO);
+		let hi = (neg.end() - sample_origin + IVec3::splat(step_i32 - 1)).div_euclid(IVec3::splat(step_i32)).min(max_grid);
+		if let Some(clear_region) = NonZeroRegion::from_min_end(lo, hi) {
+			voxels.remove_area(clear_region.min().as_uvec3(), clear_region.size());
+		}
+	}
 	(!voxels.is_empty()).then_some(voxels)
 }
 
@@ -226,7 +254,6 @@ impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
 			self.immediate_finishes.push((stream_id, params));
 			return;
 		};
-		let guard = FinishGuard { stream_id, sender: self.sender.clone() };
 
 		let cancellation = CancellationToken::new();
 		self.streams.insert(stream_id, SdfStream {
@@ -239,36 +266,32 @@ impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
 		self.by_params.entry(params).or_default().insert(stream_id);
 		self.requests.entry(params.grid).or_default().insert(params);
 
-		let given = self.given_chunks.get(&params.grid);
-		let owned_chunks: Vec<_> = chunks_in(params.area)
-			.filter(|chunk| given.is_none_or(|chunks| !chunks.contains(chunk)))
-			.filter(|&chunk| Self::might_intersect_region(&binding, chunk_region(chunk)))
+		let guard = FinishGuard { stream_id, sender: self.sender.clone() };
+		let Some(active_region) = Self::active_region(&binding, params.area) else { return; };
+		let negative_areas: Vec<NonZeroRegion> = self.given_chunks.get(&params.grid)
+			.into_iter()
+			.flatten()
+			.copied()
+			.map(chunk_region)
+			.filter(|area| area.intersects(active_region))
 			.collect();
-		if owned_chunks.is_empty() { return; }
+		if negative_areas.iter().any(|neg| neg.contains_region(active_region)) {
+			return;
+		}
 		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
 
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
 			let _guard = guard;
 			let _span = bevy::log::info_span!("SdfSource build").entered();
-			let step = step_for_lod(lod);
 			let voxel = match voxel_type {
 				Some(id) if binding.sdf.voxel().type_id() == id => binding.sdf.voxel(),
 				Some(id) if binding.sdf.lod_voxel().type_id() == id => binding.sdf.lod_voxel(),
 				_ if lod == 0 => binding.sdf.voxel(),
 				_ => binding.sdf.lod_voxel(),
 			};
-			let mut merged: Option<Voxels> = None;
-
-			for chunk in owned_chunks {
-				if cancellation.is_cancelled() {
-					break;
-				}
-				if let Some(voxels) = build_sdf_chunk(&binding, chunk, step, voxel, &cancellation) {
-					let offset = (chunk_origin(chunk) - region.min()) / step as i32;
-					merged.get_or_insert_with(|| Voxels::new_with_type(voxel.type_info())).merge_from(&voxels, offset);
-				}
-			}
-			if !cancellation.is_cancelled() && let Some(voxels) = merged {
+			if let Some(voxels) = build_sdf_region(&binding, region, active_region, lod, voxel, &negative_areas, &cancellation)
+				&& !cancellation.is_cancelled()
+			{
 				let _ = _guard.sender.send(SdfMessage::Voxels(stream_id, VoxelRegionResult { area: region, lod, voxels }));
 			}
 		});
@@ -293,7 +316,8 @@ impl SimpleFulfillerAPI<ChunkData> for SdfSource {
 
 	fn request(&mut self, request: Request<ChunkData>) {
 		let (grid, chunk) = request.params;
-		let Some(binding) = self.binding(grid).filter(|binding| Self::might_intersect_region(binding, chunk_region(chunk))) else {
+		let chunk_area = chunk_region(chunk);
+		let Some(binding) = self.binding(grid).filter(|binding| Self::active_region(binding, chunk_area).is_some()) else {
 			self.immediate_chunk_passes.push(((grid, chunk), None));
 			return;
 		};
@@ -313,7 +337,7 @@ impl SimpleFulfillerAPI<ChunkData> for SdfSource {
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
 			let _span = bevy::log::info_span!("SdfSource chunk build").entered();
 			if cancellation.is_cancelled() { return; }
-			let voxels = build_sdf_chunk(&binding, chunk, 1, binding.sdf.voxel(), &cancellation).map(Arc::new);
+			let voxels = build_sdf_region(&binding, chunk_area, chunk_area, 0, binding.sdf.voxel(), &[], &cancellation).map(Arc::new);
 			if !cancellation.is_cancelled() {
 				let _ = sender.send(SdfMessage::Chunk((grid, chunk), id, voxels));
 			}
@@ -432,6 +456,6 @@ fn sample_radius(options: SdfSourceOptions, step: u32) -> f32 {
 	}
 }
 
-fn step_for_lod(lod: u8) -> u32 {
-	1u32 << lod
+fn step_for_lod(lod: u8) -> Option<u32> {
+	1u32.checked_shl(lod as u32)
 }

@@ -15,7 +15,7 @@ use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
-use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region, chunks_in};
+use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelTypeInfo, Voxels}};
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassReaders};
 use voxel_sources::{
@@ -289,7 +289,7 @@ impl gather::ProducingNodeAPI<VoxelData> for VoxelStoreSource {
 		let mut chunks = Vec::new();
 		let mut waits_for_acquisition = false;
 		if let Some(store) = self.grids.get(&params.grid) {
-			for chunk in chunks_in(params.area) {
+			store.for_each_chunk_in(params.area, |chunk| {
 				match store.ownership(chunk) {
 					ChunkOwnership::Unowned => {}
 					ChunkOwnership::Owned => chunks.push((chunk, store.get_chunk(chunk))),
@@ -298,7 +298,7 @@ impl gather::ProducingNodeAPI<VoxelData> for VoxelStoreSource {
 						chunks.push((chunk, None));
 					}
 				}
-			}
+			});
 		}
 
 		if chunks.is_empty() {
@@ -451,11 +451,13 @@ pub(crate) fn dirty_store_edits(
 			}
 			voxels.mark_dirty(&request, tick, Some(&edit));
 		}
-		for chunk in chunks_in(region) {
-			if let Some(in_flight) = store.chunk_requests.get_mut(&(grid, chunk)) {
-				in_flight.dirty_state = in_flight.dirty_state.min(DirtyState::Dirty { tick });
-			}
-			chunks.mark_dirty(&(grid, chunk), tick, Some(&edit));
+		if let Some(grid_store) = store.grids.get(&grid) {
+			grid_store.for_each_chunk_in(region, |chunk| {
+				if let Some(in_flight) = store.chunk_requests.get_mut(&(grid, chunk)) {
+					in_flight.dirty_state = in_flight.dirty_state.min(DirtyState::Dirty { tick });
+				}
+				chunks.mark_dirty(&(grid, chunk), tick, Some(&edit));
+			});
 		}
 		presence.mark_dirty(&grid, tick, Some(&region));
 	}

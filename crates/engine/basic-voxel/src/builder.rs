@@ -1,5 +1,5 @@
 use bevy::math::{IVec3, UVec3};
-use tile_data::{TileVoxelReducer, VoxelRegionResult, chunk_origin, chunks_in};
+use tile_data::{TileVoxelReducer, VoxelRegionResult, chunk_origin, chunk_region};
 use voxel_trees::grid_tree::{NonZeroRegion, SourceOverlaps as GridSourceOverlaps};
 use voxel_data::voxel_grid_tree::VoxelGridType;
 use voxel_data::voxels::{SourceOverlap, SourceTree, VoxelReducer, VoxelType, VoxelTypeId, Voxels};
@@ -50,23 +50,26 @@ impl TileVoxelReducer for MarchingToMarchingVoxelReducer {
 	}
 }
 
-pub fn downsample_region(region: NonZeroRegion, lod: f32, fetch: impl Fn(IVec3) -> Option<Voxels>) -> Option<Voxels> {
+pub fn downsample_region<'a>(
+	region: NonZeroRegion,
+	lod: f32,
+	chunks: impl IntoIterator<Item = (IVec3, &'a Voxels)>,
+) -> Option<Voxels> {
 	let scale_down = lod.max(0.0).floor() as u8;
-	let step = 1i32 << scale_down as u32;
+	let step = 1i32.checked_shl(scale_down as u32)?;
 
-	let loaded: Vec<_> = chunks_in(region).filter_map(|chunk| Some((chunk_origin(chunk) - region.min(), fetch(chunk)?))).collect();
-	if loaded.is_empty() {
-		return None;
-	}
-
-	let sources: Vec<_> = loaded
-		.iter()
-		.map(|(local, voxels)| SourceTree {
+	let sources: Vec<_> = chunks
+		.into_iter()
+		.filter(|&(chunk, _)| region.intersects(chunk_region(chunk)))
+		.map(|(chunk, voxels)| SourceTree {
 			voxels,
 			scale_down,
-			output_offset: local.div_euclid(IVec3::splat(step)),
+			output_offset: (chunk_origin(chunk) - region.min()).div_euclid(IVec3::splat(step)),
 		})
 		.collect();
+	if sources.is_empty() {
+		return None;
+	}
 	let source_infos = sources
 		.iter()
 		.map(|source| SourceInfo { scale_down: source.scale_down, output_offset: source.output_offset })

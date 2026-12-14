@@ -28,7 +28,7 @@ use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, 
 use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use voxel_trees::grid_tree::NonZeroRegion;
-use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region, chunks_in};
+use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,18 +415,45 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<
 		self.requests.entry(params.grid).or_default().insert(params);
 
 		let guard = VoxFinishGuard { stream_id, sender: self.sender.clone() };
-		let given = self.given_chunks.get(&params.grid);
-		let owned_chunks: Vec<_> = chunks_in(params.area)
-			.filter(|chunk| given.is_none_or(|chunks| !chunks.contains(chunk)))
+		if let Some(file) = binding.file.get() {
+			let Some(available) = file.available_area.map(|area| chunk_aligned(area.translated(binding.binding.offset))) else { return };
+			if !available.intersects(params.area) { return; }
+		}
+		let given: FxHashSet<IVec3> = self.given_chunks.get(&params.grid)
+			.into_iter()
+			.flatten()
+			.copied()
+			.filter(|&chunk| params.area.intersects(chunk_region(chunk)))
 			.collect();
-		if owned_chunks.is_empty() { return; }
 		AsyncPriorityTaskPool::get().spawn(1.0, async move {
 			let _guard = guard;
 			let _span = bevy::log::info_span!("VoxSource build").entered();
 			let file = VoxFileSourceInner::<T>::get_or_load_file(&binding.file, &binding.binding.path);
-			for chunk in owned_chunks {
+			let offset = binding.binding.offset;
+			let chunk_span = IVec3::splat(CHUNK_SIZE as i32 - 1);
+			let mut target_chunks = FxHashSet::default();
+			for &source_chunk in file.chunks.keys() {
+				let translated_min = chunk_origin(source_chunk) + offset;
+				let translated_max = translated_min + chunk_span;
+				let overlap_min = translated_min.max(params.area.min());
+				let overlap_max = translated_max.min(params.area.max());
+				if !overlap_min.cmple(overlap_max).all() { continue; }
+				let g_min = chunk_of(overlap_min);
+				let g_max = chunk_of(overlap_max);
+				for z in g_min.z..=g_max.z {
+					for y in g_min.y..=g_max.y {
+						for x in g_min.x..=g_max.x {
+							let chunk = IVec3::new(x, y, z);
+							if !given.contains(&chunk) {
+								target_chunks.insert(chunk);
+							}
+						}
+					}
+				}
+			}
+			for chunk in target_chunks {
 				if cancellation.is_cancelled() { break; }
-				if let Some(voxels) = VoxFileSourceInner::<T>::translated_chunk(file, binding.binding.offset, chunk) {
+				if let Some(voxels) = VoxFileSourceInner::<T>::translated_chunk(file, offset, chunk) {
 					let _ = _guard.sender.send(VoxMessage::Voxels(
 						stream_id,
 						VoxelRegionResult { area: chunk_region(chunk), lod: 0, voxels },

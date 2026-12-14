@@ -25,7 +25,7 @@ use voxel_physics::{IsStatic, RigidBody, components::VoxelCollider};
 use voxel_lightyear::ReplicateVoxels;
 use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
-use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region, chunks_in};
+use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
 
 const WOOD_COLORS: [[u8; 4]; 3] = [[103, 67, 38, 255], [119, 78, 43, 255], [132, 88, 48, 255]];
@@ -240,8 +240,10 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 		self.requests.insert(params);
 
 		let guard = TreeFinishGuard { stream_id, sender: self.sender.clone() };
-		let owned_chunks: Vec<_> = chunks_in(params.area)
-			.filter(|chunk| !self.given_chunks.contains(chunk) && self.bounds.contains(chunk_origin(*chunk)))
+		let Some(overlap) = params.area.intersection(self.bounds) else { return; };
+		let owned_chunks: Vec<_> = self.chunks.keys()
+			.copied()
+			.filter(|chunk| overlap.intersects(chunk_region(*chunk)) && !self.given_chunks.contains(chunk))
 			.collect();
 		if owned_chunks.is_empty() { return; }
 		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
@@ -268,12 +270,11 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 				merged
 			} else {
 				// Skipping the fetch keeps the hole exact at every LOD, unlike punching the result.
-				let owned_chunks: FxHashSet<_> = owned_chunks.into_iter().collect();
-				downsample_region(region, lod as f32, |chunk| {
-					owned_chunks.contains(&chunk)
-						.then(|| chunks.get(&chunk).cloned())
-						.flatten()
-				})
+				downsample_region(
+					region,
+					lod as f32,
+					owned_chunks.iter().filter_map(|chunk| Some((*chunk, chunks.get(chunk)?))),
+				)
 			};
 			if !cancellation.is_cancelled()
 				&& let Some(voxels) = voxels.filter(|voxels| !voxels.is_empty())

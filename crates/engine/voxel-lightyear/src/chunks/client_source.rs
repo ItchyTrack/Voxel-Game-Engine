@@ -15,7 +15,7 @@ use bile_data::{
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
-use tile_data::{chunk_origin, chunk_region, chunks_in};
+use tile_data::{chunk_of, chunk_origin, chunk_region};
 use voxel_data::{grid::GridId, voxels::Voxels};
 use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, chunk_ownership_tick};
 use voxel_tasks::CancellationToken;
@@ -132,11 +132,16 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 		self.by_params.entry(params).or_default().insert(stream_id);
 		self.requests.entry(params.grid).or_default().insert(params);
 
-		let given = self.given_chunks.get(&params.grid);
-		let owned_chunks: HashSet<_> = chunks_in(params.area)
-			.filter(|chunk| given.is_none_or(|chunks| !chunks.contains(chunk)))
+		let excluded_chunks: HashSet<_> = self.given_chunks.get(&params.grid)
+			.into_iter()
+			.flatten()
+			.copied()
+			.filter(|&chunk| params.area.intersects(chunk_region(chunk)))
 			.collect();
-		if owned_chunks.is_empty() {
+		let chunk_span = chunk_of(params.area.max()) - chunk_of(params.area.min()) + IVec3::ONE;
+		let all_excluded = excluded_chunks.len() as i128
+			== i128::from(chunk_span.x) * i128::from(chunk_span.y) * i128::from(chunk_span.z);
+		if all_excluded {
 			self.streams.insert(stream_id, ClientVoxelStream {
 				request: params,
 				allowed_tick: request.allowed_tick,
@@ -156,7 +161,7 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 			dirty_state: DirtyState::UpToDate,
 			finished: false,
 		});
-		self.state.loads.lock().unwrap().request_voxels(stream_id, cancellation, params, owned_chunks);
+		self.state.loads.lock().unwrap().request_voxels(stream_id, cancellation, params, excluded_chunks);
 	}
 
 	fn cancel(&mut self, params: &VoxelRequest, latest: DirtyState, oldest: Option<u64>) {
@@ -200,7 +205,7 @@ impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 		});
 		self.chunk_streams_by_params.insert((grid, chunk), stream_id);
 		let voxel_request = VoxelRequest { grid, area: chunk_region(chunk), lod: 0, voxel_type: None };
-		self.state.loads.lock().unwrap().request_voxels(stream_id, cancellation, voxel_request, HashSet::from([chunk]));
+		self.state.loads.lock().unwrap().request_voxels(stream_id, cancellation, voxel_request, HashSet::new());
 	}
 
 	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {

@@ -4,7 +4,7 @@ use std::time::Duration;
 use bevy::{log::warn, math::IVec3};
 use bile_data::streaming::api::StreamId;
 use bile_math::NonZeroRegion;
-use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_origin};
+use tile_data::{VoxelRegionResult, chunk_region};
 use voxel_data::{compressed_voxels::CompressedVoxels, voxels::Voxels};
 use voxel_sources::VoxelRequest;
 use voxel_tasks::CancellationToken;
@@ -44,7 +44,7 @@ struct PendingVoxels {
 	stream_id: StreamId,
 	key: VoxelRequestKey,
 	cancellation: CancellationToken,
-	accepted_chunks: HashSet<IVec3>,
+	excluded_chunks: HashSet<IVec3>,
 	payloads: PendingPayloads,
 }
 
@@ -60,21 +60,33 @@ pub(crate) struct ClientLoadRegistry {
 	outgoing: Vec<ClientVoxelEvent>,
 }
 
-fn filter_accepted_chunks(
-	accepted_chunks: &HashSet<IVec3>,
+fn filter_excluded_chunks(
+	excluded_chunks: &HashSet<IVec3>,
 	region: NonZeroRegion,
 	lod: u8,
-	voxels: Voxels,
+	mut voxels: Voxels,
 ) -> Option<Voxels> {
-	let chunk_extent = (CHUNK_SIZE >> lod) as i32;
-	let mut filtered = Voxels::new_with_type(voxels.voxel_type_info());
-	for &chunk in accepted_chunks {
-		if !region.contains(chunk_origin(chunk)) { continue; }
-		let local_min = (chunk_origin(chunk) - region.min()) >> lod as i32;
-		let local_region = NonZeroRegion::new(local_min, bevy::math::UVec3::splat(chunk_extent as u32)).unwrap();
-		filtered.merge_region_from(&voxels, Some(local_region), IVec3::ZERO);
+	if excluded_chunks.is_empty() {
+		return (!voxels.is_empty()).then_some(voxels);
 	}
-	(!filtered.is_empty()).then_some(filtered)
+	let step = 1i32.checked_shl(lod as u32)?;
+	let max_grid = IVec3::new(
+		region.size().x.div_ceil(step as u32) as i32,
+		region.size().y.div_ceil(step as u32) as i32,
+		region.size().z.div_ceil(step as u32) as i32,
+	);
+	for &chunk in excluded_chunks {
+		let Some(overlap) = region.intersection(chunk_region(chunk)) else { continue };
+		let lo = (overlap.min() - region.min()).div_euclid(IVec3::splat(step)).max(IVec3::ZERO);
+		let hi = (overlap.end() - region.min() + IVec3::splat(step - 1)).div_euclid(IVec3::splat(step)).min(max_grid);
+		if let Some(clear_region) = NonZeroRegion::from_min_end(lo, hi) {
+			voxels.remove_area(clear_region.min().as_uvec3(), clear_region.size());
+			if voxels.is_empty() {
+				return None;
+			}
+		}
+	}
+	(!voxels.is_empty()).then_some(voxels)
 }
 
 impl ClientLoadRegistry {
@@ -83,7 +95,7 @@ impl ClientLoadRegistry {
 		stream_id: StreamId,
 		cancellation: CancellationToken,
 		request: VoxelRequest,
-		accepted_chunks: HashSet<IVec3>,
+		excluded_chunks: HashSet<IVec3>,
 	) {
 		let id = self.ids.allocate();
 		let key = VoxelRequestKey { grid: request.grid, region: request.area, lod: request.lod, voxel_type: request.voxel_type };
@@ -91,7 +103,7 @@ impl ClientLoadRegistry {
 			stream_id,
 			key,
 			cancellation,
-			accepted_chunks,
+			excluded_chunks,
 			payloads: PendingPayloads::AwaitingManifest { payloads: HashMap::new() },
 		});
 		self.requests.push_back(VoxelLoadRequest { id, key });
@@ -227,7 +239,7 @@ impl ClientLoadRegistry {
 		};
 		*received_flag = true;
 		let stream_id = pending.stream_id;
-		let event = filter_accepted_chunks(&pending.accepted_chunks, metadata.region, metadata.lod, voxels)
+		let event = filter_excluded_chunks(&pending.excluded_chunks, metadata.region, metadata.lod, voxels)
 			.map(|voxels| ClientVoxelEvent::Voxels(stream_id, VoxelRegionResult { area: metadata.region, lod: metadata.lod, voxels }));
 		let complete = received.iter().all(|received| *received);
 		if let Some(event) = event {
