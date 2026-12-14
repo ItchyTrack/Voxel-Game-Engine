@@ -15,12 +15,13 @@ use bile_data::{
 	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
 };
 use bile_math::NonZeroRegion;
+use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
-use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
+use voxel_sources::{ChunkData, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use voxel_trees::sdf::Sdf;
 
@@ -97,7 +98,7 @@ pub struct SdfSource {
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
 	immediate_finishes: Vec<(StreamId, VoxelRequest)>,
-	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+	pending_bounds: Vec<(StreamId, SceneNodeId, DirtyState)>,
 }
 
 #[derive(Default)]
@@ -110,7 +111,7 @@ impl Plugin for SdfSourcePlugin {
 		}
 		app.world_mut().spawn((Name::new("SdfSource"), SdfSource::new()));
 		app.register_producer_gather::<VoxelData, SdfSource>()
-			.register_producer_gather::<VoxelPresence, SdfSource>()
+			.register_producer_gather::<NodeBoundsParts, SdfSource>()
 			.register_ownership_fulfiller::<ChunkData, SdfSource>()
 			.add_systems(PreUpdate, sync_sdf_bindings)
 			.add_systems(BileDataSchedule, pass_sdf_data.in_set(BileDataSystemSet::PassData));
@@ -149,7 +150,7 @@ impl SdfSource {
 			by_params: FxHashMap::default(),
 			requests: FxHashMap::default(),
 			immediate_finishes: Vec::new(),
-			pending_presence: Vec::new(),
+			pending_bounds: Vec::new(),
 		}
 	}
 
@@ -368,13 +369,13 @@ impl OwnershipFulfillerAPI<ChunkData> for SdfSource {
 	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
 }
 
-impl gather::ProducingNodeAPI<VoxelPresence> for SdfSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
-		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
+impl gather::ProducingNodeAPI<NodeBoundsParts> for SdfSource {
+	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
+		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_presence.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
 	}
 }
 
@@ -394,21 +395,23 @@ fn sync_sdf_bindings(
 
 fn pass_sdf_data(
 	node: Single<(Entity, &mut SdfSource)>,
+	scene_nodes: Res<SceneNodeIndex>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut chunks: simple::api::DataPasser<ChunkData>,
-	mut presence: gather::DataPasser<VoxelPresence>,
+	mut bounds: gather::DataPasser<NodeBoundsParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
-	for (stream_id, grid, _) in std::mem::take(&mut node.pending_presence) {
-		if let Some(binding) = node.binding(grid)
+	for (stream_id, node_id, _) in std::mem::take(&mut node.pending_bounds) {
+		if let Some(grid) = scene_nodes.entity(node_id)
+			&& let Some(binding) = node.binding(grid)
 			&& let Some((bounds_min, bounds_max)) = binding.sdf.bounds()
 			&& bounds_min.cmplt(bounds_max).all()
 			&& let Some(region) = NonZeroRegion::from_min_end(bounds_min.floor().as_ivec3(), bounds_max.ceil().as_ivec3())
 		{
-			presence.push(entity, stream_id, &grid, DirtyState::UpToDate, chunk_aligned(region));
+			bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, chunk_aligned(region));
 		}
-		presence.finish(entity, stream_id, &grid);
+		bounds.finish(entity, stream_id, &node_id);
 	}
 	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
 		voxels.finish(entity, stream_id, &params);

@@ -57,13 +57,3 @@ impl DynParam<OwnershipFulfillerParams<ChunkData>> for ChunkStateTick {
 pub fn chunk_ownership_tick(ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>) -> u64 {
 	ownership_params.get::<ChunkStateTick>().current_tick()
 }
-
-/// The regions where a grid has voxels, gathered from every source of the grid. An edit's diff is the region it
-/// touched, which may grow the presence.
-pub struct VoxelPresence;
-
-impl DataType for VoxelPresence {
-	type Params = GridId;
-	type Data = NonZeroRegion;
-	type Diff = NonZeroRegion;
-}

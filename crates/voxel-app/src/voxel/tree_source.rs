@@ -20,10 +20,10 @@ use voxel_data::{
 	voxels::{VoxelType, Voxels},
 };
 use bile_math::NonZeroRegion;
-use bile_scene::NodeBounds;
+use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use voxel_physics::{IsStatic, RigidBody, components::VoxelCollider};
 use voxel_lightyear::ReplicateVoxels;
-use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
+use voxel_sources::{ChunkData, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
@@ -100,10 +100,10 @@ impl Plugin for TreeSourcePlugin {
 			TreeSource::new(grid.clone(), bounds, chunks, mass),
 		));
 		app.register_producer_gather::<VoxelData, TreeSource>()
-			.register_producer_gather::<VoxelPresence, TreeSource>()
+			.register_producer_gather::<NodeBoundsParts, TreeSource>()
 			.register_producer_gather::<GridMassParts, TreeSource>()
 			.register_ownership_fulfiller::<ChunkData, TreeSource>()
-			.insert_resource(TreeGrid { grid, bounds, position: self.position })
+			.insert_resource(TreeGrid { grid, position: self.position })
 			.add_systems(Startup, spawn_tree)
 			.add_systems(BileDataSchedule, (
 				dirty_tree_source.in_set(BileDataSystemSet::PropagateDirty),
@@ -115,7 +115,6 @@ impl Plugin for TreeSourcePlugin {
 #[derive(Resource, Clone)]
 struct TreeGrid {
 	grid: Arc<OnceLock<GridId>>,
-	bounds: NonZeroRegion,
 	position: Vec3,
 }
 
@@ -159,7 +158,7 @@ struct TreeSource {
 	immediate_chunk_passes: Vec<((GridId, IVec3), DirtyState, Option<Arc<Voxels>>)>,
 	pending_mass_transfers: FxHashSet<(GridId, IVec3)>,
 	pending_mass_removals: Vec<(GridId, MassProperties)>,
-	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+	pending_bounds: Vec<(StreamId, SceneNodeId, DirtyState)>,
 	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
 	given_away_mass: MassProperties,
 }
@@ -187,7 +186,7 @@ impl TreeSource {
 			immediate_chunk_passes: Vec::new(),
 			pending_mass_transfers: FxHashSet::default(),
 			pending_mass_removals: Vec::new(),
-			pending_presence: Vec::new(),
+			pending_bounds: Vec::new(),
 			pending_mass: Vec::new(),
 			given_away_mass: MassProperties::ZERO,
 		}
@@ -325,13 +324,13 @@ impl OwnershipFulfillerAPI<ChunkData> for TreeSource {
 	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
 }
 
-impl gather::ProducingNodeAPI<VoxelPresence> for TreeSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
-		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
+impl gather::ProducingNodeAPI<NodeBoundsParts> for TreeSource {
+	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
+		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_presence.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
 	}
 }
 
@@ -359,19 +358,20 @@ fn dirty_tree_source(
 
 fn pass_tree_data(
 	node: Single<(Entity, &mut TreeSource)>,
+	scene_nodes: Res<SceneNodeIndex>,
 	readers: Res<VoxelMassReaders>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut chunks: simple::api::DataPasser<ChunkData>,
-	mut presence: gather::DataPasser<VoxelPresence>,
+	mut bounds: gather::DataPasser<NodeBoundsParts>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
-	for (stream_id, grid, _) in std::mem::take(&mut node.pending_presence) {
-		if node.is_mine(grid) {
-			presence.push(entity, stream_id, &grid, DirtyState::UpToDate, node.bounds);
+	for (stream_id, node_id, _) in std::mem::take(&mut node.pending_bounds) {
+		if scene_nodes.entity(node_id).is_some_and(|grid| node.is_mine(grid)) {
+			bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, node.bounds);
 		}
-		presence.finish(entity, stream_id, &grid);
+		bounds.finish(entity, stream_id, &node_id);
 	}
 	for (stream_id, grid, _) in std::mem::take(&mut node.pending_mass) {
 		if node.is_mine(grid) {
@@ -411,7 +411,7 @@ fn pass_tree_data(
 fn spawn_tree(mut commands: Commands, tree: Res<TreeGrid>) {
 	let body = commands.spawn((RigidBody, IsStatic, Transform::from_translation(tree.position))).id();
 
-	let grid = commands.spawn((Transform::IDENTITY, Grid::new::<BasicVoxel>(), GridEditIdManager::default(), ReplicateVoxels, VoxelCollider, VoxelMass, NodeBounds::new(tree.bounds))).id();
+	let grid = commands.spawn((Transform::IDENTITY, SceneNodeId::new(), Grid::new::<BasicVoxel>(), GridEditIdManager::default(), ReplicateVoxels, VoxelCollider, VoxelMass)).id();
 	let _ = tree.grid.set(grid);
 	commands.entity(body).add_child(grid);
 }

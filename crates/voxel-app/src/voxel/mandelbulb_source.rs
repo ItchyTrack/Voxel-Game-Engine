@@ -1,5 +1,6 @@
 use bevy::math::Vec3;
 use bevy::prelude::*;
+use bile_scene::SceneNodeId;
 
 use voxel_data::grid::Grid;
 use voxel_trees::sdf::Sdf;
@@ -98,6 +99,7 @@ impl VoxelSdf for MandelbulbSdf {
 pub fn spawn_mandelbulb_grid(mut commands: Commands) {
 	commands.spawn((
 		Transform::from_translation(Vec3::new(0.0, 0.0, -1000.0)),
+		SceneNodeId::new(),
 		Grid::new::<BasicVoxel>(),
 		GridEditIdManager::default(),
 		SdfGrid::with_options(MandelbulbSdf::default(), SdfSourceOptions {

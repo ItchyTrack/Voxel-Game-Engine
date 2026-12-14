@@ -12,6 +12,7 @@ use bile_data::{
 	streaming::{api::StreamId, gather},
 };
 use bile_math::NonZeroRegion;
+use bile_scene::{NodeBounds, NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -19,7 +20,7 @@ use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelTypeInfo, Voxels}};
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassReaders};
 use voxel_sources::{
-	ChunkData, VoxelData, VoxelPresence, VoxelRequest, chunk_ownership_tick,
+	ChunkData, VoxelData, VoxelRequest, chunk_ownership_tick,
 	edit::{GridEdit, GridGeneration, VoxelEdit},
 };
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
@@ -86,7 +87,8 @@ pub struct VoxelStoreSource {
 	chunk_requests: FxHashMap<(GridId, IVec3), ChunkRequestState>,
 	waiting_chunk_requests: FxHashMap<(GridId, IVec3), Vec<DirtyState>>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), DirtyState, Option<Arc<Voxels>>)>,
-	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+	pending_bounds: Vec<(StreamId, SceneNodeId, DirtyState)>,
+	reported_bounds: FxHashMap<GridId, NonZeroRegion>,
 	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
 }
 
@@ -111,7 +113,8 @@ impl VoxelStoreSource {
 			chunk_requests: FxHashMap::default(),
 			waiting_chunk_requests: FxHashMap::default(),
 			immediate_chunk_passes: Vec::new(),
-			pending_presence: Vec::new(),
+			pending_bounds: Vec::new(),
+			reported_bounds: FxHashMap::default(),
 			pending_mass: Vec::new(),
 		}
 	}
@@ -402,13 +405,13 @@ impl OwnershipFulfillerAPI<ChunkData> for VoxelStoreSource {
 	}
 }
 
-impl gather::ProducingNodeAPI<VoxelPresence> for VoxelStoreSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
-		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
+impl gather::ProducingNodeAPI<NodeBoundsParts> for VoxelStoreSource {
+	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
+		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_presence.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
 	}
 }
 
@@ -422,12 +425,13 @@ impl gather::ProducingNodeAPI<GridMassParts> for VoxelStoreSource {
 	}
 }
 
-/// The consumers of edited voxels get the edit as a diff. Edits can grow the presence of the grid.
+/// The consumers of edited voxels get the edit as a diff. Edits can grow the bounds of the grid.
 pub(crate) fn dirty_store_edits(
 	store: Single<&mut VoxelStoreSource>,
+	scene_nodes: Res<SceneNodeIndex>,
 	mut voxels: gather::DataDirtier<VoxelData>,
 	mut chunks: simple::api::DataDirtier<ChunkData>,
-	mut presence: gather::DataDirtier<VoxelPresence>,
+	mut bounds: gather::DataDirtier<NodeBoundsParts>,
 	mut mass: gather::DataDirtier<GridMassParts>,
 ) {
 	let mut store = store.into_inner();
@@ -459,24 +463,41 @@ pub(crate) fn dirty_store_edits(
 				chunks.mark_dirty(&(grid, chunk), tick, Some(&edit));
 			});
 		}
-		presence.mark_dirty(&grid, tick, Some(&region));
+		let bounds_grew = match store.reported_bounds.get_mut(&grid) {
+			Some(reported) if reported.contains_region(region) => false,
+			Some(reported) => {
+				*reported = NodeBounds::union_region(*reported, region);
+				true
+			}
+			None => {
+				store.reported_bounds.insert(grid, region);
+				true
+			}
+		};
+		if bounds_grew && let Some(node_id) = scene_nodes.id(grid) {
+			bounds.mark_dirty(&node_id, tick, Some(&region));
+		}
 	}
 }
 
 pub(crate) fn pass_store_data(
 	store: Single<(Entity, &mut VoxelStoreSource)>,
+	scene_nodes: Res<SceneNodeIndex>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut chunks: simple::api::DataPasser<ChunkData>,
-	mut presence: gather::DataPasser<VoxelPresence>,
+	mut bounds: gather::DataPasser<NodeBoundsParts>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut store) = store.into_inner();
 	let store = &mut *store;
-	for (stream_id, grid, _) in std::mem::take(&mut store.pending_presence) {
-		if let Some(region) = store.grids.get(&grid).and_then(GridStore::available_area) {
-			presence.push(entity, stream_id, &grid, DirtyState::UpToDate, region);
+	for (stream_id, node_id, _) in std::mem::take(&mut store.pending_bounds) {
+		if let Some(grid) = scene_nodes.entity(node_id)
+			&& let Some(region) = store.grids.get(&grid).and_then(GridStore::available_area)
+		{
+			store.reported_bounds.insert(grid, region);
+			bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, region);
 		}
-		presence.finish(entity, stream_id, &grid);
+		bounds.finish(entity, stream_id, &node_id);
 	}
 	for (stream_id, grid, _) in std::mem::take(&mut store.pending_mass) {
 		if store.grids.contains_key(&grid) {

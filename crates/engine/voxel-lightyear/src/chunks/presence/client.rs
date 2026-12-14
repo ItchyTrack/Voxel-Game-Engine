@@ -4,8 +4,8 @@ use bevy::log::warn;
 use bevy::prelude::*;
 use bile_data::streaming::api::StreamId;
 use bile_math::NonZeroRegion;
+use bile_scene::SceneNodeId;
 use lightyear::prelude::{Client, EventSender, RemoteEvent};
-use voxel_data::grid::GridId;
 use voxel_tasks::CancellationToken;
 
 use super::{PresenceCancel, PresenceLoad, PresenceLoaded, PresenceRequest};
@@ -19,7 +19,7 @@ pub(crate) enum ClientPresenceEvent {
 
 struct PendingPresence {
 	stream_id: StreamId,
-	grid: GridId,
+	node: SceneNodeId,
 	cancellation: CancellationToken,
 }
 
@@ -37,11 +37,11 @@ impl ClientPresenceRegistry {
 		&mut self,
 		stream_id: StreamId,
 		cancellation: CancellationToken,
-		grid: GridId,
+		node: SceneNodeId,
 	) {
 		let id = self.ids.allocate();
-		self.pending.insert(id, PendingPresence { stream_id, grid, cancellation });
-		self.requests.push_back(PresenceRequest { id, grid });
+		self.pending.insert(id, PendingPresence { stream_id, node, cancellation });
+		self.requests.push_back(PresenceRequest { id, node });
 	}
 
 	pub(crate) fn take_events(&mut self) -> Vec<ClientPresenceEvent> {
@@ -63,8 +63,8 @@ impl ClientPresenceRegistry {
 			self.cancel(load.id);
 			return;
 		}
-		if pending.grid != load.grid {
-			warn!(id=?load.id, expected=?pending.grid, actual=?load.grid, ?from, "ignoring mismatched remote presence payload");
+		if pending.node != load.node {
+			warn!(id=?load.id, expected=?pending.node, actual=?load.node, ?from, "ignoring mismatched remote presence payload");
 			return;
 		}
 		let stream_id = pending.stream_id;

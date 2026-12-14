@@ -17,7 +17,7 @@ use bile_data::{
 	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
 };
 use bile_math::NonZeroRegion;
-use bile_scene::NodeBounds;
+use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -27,7 +27,7 @@ use voxel_data::grid::{Grid, GridId};
 use voxel_physics::{components::VoxelCollider, IsStatic, RigidBody};
 use voxel_lightyear::ReplicateVoxels;
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin};
-use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
+use voxel_sources::{ChunkData, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 
 use super::generation::{build_planet_region, planet_lod_voxel, planet_mass_properties, planet_region_mass_properties, planet_voxel};
@@ -50,7 +50,7 @@ impl Plugin for ProceduralPlanetPlugin {
 			ProceduralPlanetSource::new(grids.clone()),
 		));
 		app.register_producer_gather::<VoxelData, ProceduralPlanetSource>()
-			.register_producer_gather::<VoxelPresence, ProceduralPlanetSource>()
+			.register_producer_gather::<NodeBoundsParts, ProceduralPlanetSource>()
 			.register_producer_gather::<GridMassParts, ProceduralPlanetSource>()
 			.register_ownership_fulfiller::<ChunkData, ProceduralPlanetSource>()
 			.insert_resource(PlanetGridMap { grids })
@@ -120,7 +120,7 @@ struct ProceduralPlanetSource {
 	immediate_finishes: Vec<(StreamId, VoxelRequest)>,
 	pending_mass_transfers: FxHashSet<(GridId, IVec3)>,
 	pending_mass_removals: Vec<(GridId, MassProperties)>,
-	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+	pending_bounds: Vec<(StreamId, SceneNodeId, DirtyState)>,
 	mass_streams: FxHashMap<StreamId, PlanetMassStream>,
 	mass_by_grid: FxHashMap<GridId, FxHashSet<StreamId>>,
 	immediate_mass_passes: Vec<(StreamId, GridId, DirtyState, Option<MassProperties>)>,
@@ -145,7 +145,7 @@ impl ProceduralPlanetSource {
 			immediate_finishes: Vec::new(),
 			pending_mass_transfers: FxHashSet::default(),
 			pending_mass_removals: Vec::new(),
-			pending_presence: Vec::new(),
+			pending_bounds: Vec::new(),
 			mass_streams: FxHashMap::default(),
 			mass_by_grid: FxHashMap::default(),
 			immediate_mass_passes: Vec::new(),
@@ -333,13 +333,13 @@ impl OwnershipFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
 }
 
-impl gather::ProducingNodeAPI<VoxelPresence> for ProceduralPlanetSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
-		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
+impl gather::ProducingNodeAPI<NodeBoundsParts> for ProceduralPlanetSource {
+	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
+		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_presence.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
 	}
 }
 
@@ -432,20 +432,22 @@ fn pass_planet_mass(
 
 fn pass_planet_data(
 	node: Single<(Entity, &mut ProceduralPlanetSource)>,
+	scene_nodes: Res<SceneNodeIndex>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut chunks: simple::api::DataPasser<ChunkData>,
-	mut presence: gather::DataPasser<VoxelPresence>,
+	mut bounds: gather::DataPasser<NodeBoundsParts>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
-	for (stream_id, grid, _) in std::mem::take(&mut node.pending_presence) {
-		if let Some(tile_index) = node.tile_index(grid)
+	for (stream_id, node_id, _) in std::mem::take(&mut node.pending_bounds) {
+		if let Some(grid) = scene_nodes.entity(node_id)
+			&& let Some(tile_index) = node.tile_index(grid)
 			&& let Some(tile) = planet_tiles().get(tile_index)
 		{
-			presence.push(entity, stream_id, &grid, DirtyState::UpToDate, tile.bounds);
+			bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, tile.bounds);
 		}
-		presence.finish(entity, stream_id, &grid);
+		bounds.finish(entity, stream_id, &node_id);
 	}
 	for (stream_id, grid, _, properties) in std::mem::take(&mut node.immediate_mass_passes) {
 		pass_planet_mass(entity, stream_id, grid, properties, &node.given_away_mass, &mut mass);
@@ -511,12 +513,12 @@ fn spawn_planet(mut commands: Commands, grids: Res<PlanetGridMap>) {
 		let grid_entity = commands
 			.spawn((
 				transform,
+				SceneNodeId::new(),
 				Grid::new::<BasicVoxel>(),
 				VoxelCollider,
 				VoxelMass,
 				GridEditIdManager::default(),
 				ReplicateVoxels,
-				NodeBounds::new(tile.bounds),
 			))
 			.id();
 		grid_map.insert(grid_entity, tile.index);

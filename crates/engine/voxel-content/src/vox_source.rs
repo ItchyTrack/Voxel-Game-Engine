@@ -16,6 +16,7 @@ use bile_data::{
 	},
 	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
 };
+use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -25,7 +26,7 @@ use voxel_data::{
 	voxels::{VoxelType, Voxels},
 };
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
-use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
+use voxel_sources::{ChunkData, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use voxel_trees::grid_tree::NonZeroRegion;
 use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
@@ -45,6 +46,7 @@ enum VoxMessage {
 	Voxels(StreamId, VoxelRegionResult),
 	Finished(StreamId),
 	Chunk((GridId, IVec3), u64, Option<Arc<Voxels>>),
+	Bounds(StreamId, SceneNodeId, Option<NonZeroRegion>),
 }
 
 struct VoxChunkRequest {
@@ -90,7 +92,8 @@ pub struct VoxFileSource<T: VoxMaterialVoxel> {
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
 	immediate_finishes: Vec<(StreamId, VoxelRequest)>,
-	pending_presence: Vec<(StreamId, GridId, DirtyState)>,
+	pending_bounds: Vec<(StreamId, SceneNodeId, DirtyState)>,
+	bounds_streams: FxHashMap<StreamId, (SceneNodeId, DirtyState, CancellationToken)>,
 	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
 }
 
@@ -113,7 +116,7 @@ impl<T: VoxMaterialVoxel> Plugin for VoxFileSourcePlugin<T> {
 			VoxFileSource::<T>::new(),
 		));
 		app.register_producer_gather::<VoxelData, VoxFileSource<T>>()
-			.register_producer_gather::<VoxelPresence, VoxFileSource<T>>()
+			.register_producer_gather::<NodeBoundsParts, VoxFileSource<T>>()
 			.register_producer_gather::<GridMassParts, VoxFileSource<T>>()
 			.register_ownership_fulfiller::<ChunkData, VoxFileSource<T>>()
 			.add_systems(PreUpdate, sync_vox_bindings::<T>)
@@ -189,7 +192,8 @@ impl<T: VoxMaterialVoxel> VoxFileSource<T> {
 			by_params: FxHashMap::default(),
 			requests: FxHashMap::default(),
 			immediate_finishes: Vec::new(),
-			pending_presence: Vec::new(),
+			pending_bounds: Vec::new(),
+			bounds_streams: FxHashMap::default(),
 			pending_mass: Vec::new(),
 		}
 	}
@@ -535,13 +539,22 @@ impl<T: VoxMaterialVoxel> OwnershipFulfillerAPI<ChunkData> for VoxFileSource<T> 
 	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
 }
 
-impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelPresence> for VoxFileSource<T> {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
-		self.pending_presence.push((stream_id, request.params, request.allowed_tick));
+impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<NodeBoundsParts> for VoxFileSource<T> {
+	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
+		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_presence.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+		let cancelled: Vec<_> = self.bounds_streams.iter()
+			.filter(|(_, (stream_id, allowed_tick, _))| *stream_id == *id && in_cancel_range(*allowed_tick, latest, oldest))
+			.map(|(&stream, _)| stream)
+			.collect();
+		for stream in cancelled {
+			if let Some((_, _, cancellation)) = self.bounds_streams.remove(&stream) {
+				cancellation.cancel();
+			}
+		}
 	}
 }
 
@@ -605,21 +618,38 @@ fn finish_vox_chunk_transfer<T: VoxMaterialVoxel>(
 
 fn pass_vox_data<T: VoxMaterialVoxel>(
 	node: Single<(Entity, &mut VoxFileSource<T>)>,
+	scene_nodes: Res<SceneNodeIndex>,
 	readers: Res<VoxelMassReaders>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut chunks: simple::api::DataPasser<ChunkData>,
-	mut presence: gather::DataPasser<VoxelPresence>,
+	mut bounds: gather::DataPasser<NodeBoundsParts>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
-	for (stream_id, grid, _) in std::mem::take(&mut node.pending_presence) {
-		if let Some(binding) = node.inner.binding(grid)
-			&& let Some(region) = VoxFileSourceInner::<T>::translated_available_area(&binding)
-		{
-			presence.push(entity, stream_id, &grid, DirtyState::UpToDate, region);
+	for (stream_id, node_id, allowed_tick) in std::mem::take(&mut node.pending_bounds) {
+		let Some(binding) = scene_nodes.entity(node_id).and_then(|grid| node.inner.binding(grid)) else {
+			bounds.finish(entity, stream_id, &node_id);
+			continue;
+		};
+		if let Some(file) = binding.file.get() {
+			if let Some(region) = file.available_area.map(|area| chunk_aligned(area.translated(binding.binding.offset))) {
+				bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, region);
+			}
+			bounds.finish(entity, stream_id, &node_id);
+		} else {
+			let cancellation = CancellationToken::new();
+			let sender = node.sender.clone();
+			node.bounds_streams.insert(stream_id, (node_id, allowed_tick, cancellation.clone()));
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _span = bevy::log::info_span!("VoxSource bounds").entered();
+				if cancellation.is_cancelled() { return; }
+				let region = VoxFileSourceInner::<T>::translated_available_area(&binding);
+				if !cancellation.is_cancelled() {
+					let _ = sender.send(VoxMessage::Bounds(stream_id, node_id, region));
+				}
+			});
 		}
-		presence.finish(entity, stream_id, &grid);
 	}
 	for (stream_id, grid, _) in std::mem::take(&mut node.pending_mass) {
 		if let Some(mut part) = node.grid_mass(grid, &readers) {
@@ -654,6 +684,14 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 					node.chunk_requests.remove(&params);
 					finish_vox_chunk_transfer(node, &readers, params.0, params.1, &data);
 					chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+				}
+			}
+			VoxMessage::Bounds(stream_id, node_id, region) => {
+				if node.bounds_streams.remove(&stream_id).is_some() {
+					if let Some(region) = region {
+						bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, region);
+					}
+					bounds.finish(entity, stream_id, &node_id);
 				}
 			}
 		}

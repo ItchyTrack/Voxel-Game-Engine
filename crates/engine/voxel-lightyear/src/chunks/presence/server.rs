@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::log::warn;
 use bevy::prelude::*;
-use bile_data::{DirtyState, streaming::api::{Requester, SimpleRequesterAPI, StreamId}};
+use bile_data::{
+	DirtyState, Request,
+	simple::api::{Requester, SimpleRequesterAPI},
+};
 use bile_math::NonZeroRegion;
-use lightyear::prelude::{EventSender, PeerId, NetworkingMetadata, RemoteEvent};
-use voxel_data::grid::GridId;
-use voxel_sources::{Gathered, StreamGatherer, VoxelPresence};
+use bile_scene::{NodeBounds, NodeBoundsData, SceneNodeId, SceneNodeIndex};
+use lightyear::prelude::{EventSender, NetworkingMetadata, PeerId, RemoteEvent};
 
 use super::{PresenceCancel, PresenceLoad, PresenceLoaded, PresenceRequest};
 use crate::ReplicateVoxelsRestriction;
@@ -31,24 +33,18 @@ impl OutgoingPresenceMessage {
 	}
 }
 
-/// Consumes [`VoxelPresence`] on behalf of remote clients.
+/// Consumes [`NodeBoundsData`] on behalf of remote clients.
 #[derive(Component, Default)]
 pub(super) struct ServerPresenceNode {
-	presence: StreamGatherer<VoxelPresence>,
+	ready: Vec<(SceneNodeId, Option<NodeBounds>)>,
 }
 
-impl SimpleRequesterAPI<VoxelPresence> for ServerPresenceNode {
-	fn push(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, region: NonZeroRegion) {
-		self.presence.push_data(stream_id, grid, dirty_state, region);
+impl SimpleRequesterAPI<NodeBoundsData> for ServerPresenceNode {
+	fn pass_data(&mut self, id: &SceneNodeId, _dirty_state: DirtyState, data: &Option<NodeBounds>) {
+		self.ready.push((*id, *data));
 	}
 
-	fn finish(&mut self, stream_id: StreamId, grid: &GridId) {
-		self.presence.finish_data(stream_id, grid);
-	}
-
-	fn dirty_data(&mut self, grid: &GridId, _last_clean_tick: u64, region: Option<&NonZeroRegion>) {
-		self.presence.dirty_data(grid, region);
-	}
+	fn dirty_data(&mut self, _id: &SceneNodeId, _last_clean_tick: u64, _diff: Option<&NonZeroRegion>) {}
 }
 
 pub(super) enum IncomingPresenceMessage {
@@ -60,25 +56,27 @@ pub(super) enum IncomingPresenceMessage {
 pub(super) struct PendingPresenceLoads {
 	// The observers that receive the messages cannot reach Bile
 	incoming: Vec<IncomingPresenceMessage>,
-	owners_by_grid: HashMap<GridId, HashSet<PresenceOwner>>,
-	by_owner: HashMap<PresenceOwner, GridId>,
+	owners_by_node: HashMap<SceneNodeId, HashSet<PresenceOwner>>,
+	by_owner: HashMap<PresenceOwner, SceneNodeId>,
 	cancelled: HashSet<PresenceOwner>,
 	outgoing: VecDeque<OutgoingPresenceMessage>,
 }
 
-type PresenceRequester<'w, 's, 'a> = (Entity, &'a mut ServerPresenceNode, &'a mut Requester<'w, 's, VoxelPresence>);
+type PresenceRequester<'w, 's, 'a> = (Entity, &'a mut ServerPresenceNode, &'a mut Requester<'w, 's, NodeBoundsData>);
 
 impl PendingPresenceLoads {
-	fn request(&mut self, peer: PeerId, request: PresenceRequest, (node, presence, requester): PresenceRequester) {
+	fn request(&mut self, peer: PeerId, request: PresenceRequest, (entity, presence, requester): PresenceRequester) {
 		let owner = PresenceOwner { peer, id: request.id };
 		if self.cancelled.remove(&owner) { return; }
-		self.remove_owner(owner, (node, &mut *presence, &mut *requester));
-		self.by_owner.insert(owner, request.grid);
-		let owners = self.owners_by_grid.entry(request.grid).or_default();
+		self.remove_owner(owner, (entity, &mut *presence, &mut *requester));
+		self.by_owner.insert(owner, request.node);
+		let owners = self.owners_by_node.entry(request.node).or_default();
 		let first = owners.is_empty();
 		owners.insert(owner);
-		if first {
-			presence.presence.request(requester, node, request.grid);
+		if first
+			&& let Some((bounds, _)) = requester.request(entity, &Request::new(request.node, DirtyState::UpToDate))
+		{
+			presence.ready.push((request.node, bounds));
 		}
 	}
 
@@ -89,44 +87,44 @@ impl PendingPresenceLoads {
 		}
 	}
 
-	fn remove_owner(&mut self, owner: PresenceOwner, (node, presence, requester): PresenceRequester) -> bool {
+	fn remove_owner(&mut self, owner: PresenceOwner, (entity, _, requester): PresenceRequester) -> bool {
 		self.outgoing.retain(|message| message.owner() != owner);
-		let Some(grid) = self.by_owner.remove(&owner) else { return false };
-		if let Some(owners) = self.owners_by_grid.get_mut(&grid) {
+		let Some(node) = self.by_owner.remove(&owner) else { return false };
+		if let Some(owners) = self.owners_by_node.get_mut(&node) {
 			owners.remove(&owner);
 			if owners.is_empty() {
-				self.owners_by_grid.remove(&grid);
-				presence.presence.cancel(requester, node, &grid);
+				self.owners_by_node.remove(&node);
+				requester.cancel(entity, &node, DirtyState::UpToDate, None);
 			}
 		}
 		true
 	}
 
-	fn remove_disconnected(&mut self, connected: impl Fn(PeerId) -> bool, (node, presence, requester): PresenceRequester) {
+	fn remove_disconnected(&mut self, connected: impl Fn(PeerId) -> bool, (entity, presence, requester): PresenceRequester) {
 		let disconnected: Vec<_> = self.by_owner.keys()
 			.filter(|owner| !connected(owner.peer))
 			.copied()
 			.collect();
 		for owner in disconnected {
-			self.remove_owner(owner, (node, &mut *presence, &mut *requester));
+			self.remove_owner(owner, (entity, &mut *presence, &mut *requester));
 		}
 		self.cancelled.retain(|owner| connected(owner.peer));
 		self.outgoing.retain(|message| connected(message.owner().peer));
 	}
 
-	// Clients get the presence once
+	// Clients get the bounds once
 	fn deliver(
 		&mut self,
-		grid: GridId,
-		regions: &[NonZeroRegion],
+		node_id: SceneNodeId,
+		bounds: Option<NodeBounds>,
 		restriction: Option<&ReplicateVoxelsRestriction>,
-		(node, presence, requester): PresenceRequester,
+		(entity, _, requester): PresenceRequester,
 	) {
-		let Some(owners) = self.owners_by_grid.remove(&grid) else { return };
-		presence.presence.cancel(requester, node, &grid);
+		let Some(owners) = self.owners_by_node.remove(&node_id) else { return };
+		requester.cancel(entity, &node_id, DirtyState::UpToDate, None);
 		for owner in owners {
 			self.by_owner.remove(&owner);
-			for &region in regions.iter() {
+			if let Some(region) = bounds.map(|b| b.region()) {
 				let region = if let Some(readable) = restriction.and_then(|restriction| restriction.readable_aabb(owner.peer)) {
 					region.intersection(readable)
 				} else if restriction.is_some() {
@@ -137,7 +135,7 @@ impl PendingPresenceLoads {
 				if let Some(region) = region {
 					self.outgoing.push_back(OutgoingPresenceMessage::Load {
 						owner,
-						load: PresenceLoad { id: owner.id, grid, region },
+						load: PresenceLoad { id: owner.id, node: node_id, region },
 					});
 				}
 			}
@@ -167,8 +165,9 @@ pub(super) fn receive_cancel(
 
 pub(super) fn update_presence(
 	node: Single<(Entity, &mut ServerPresenceNode)>,
+	scene_nodes: Res<SceneNodeIndex>,
 	grids: Query<Option<&ReplicateVoxelsRestriction>>,
-	mut requester: Requester<VoxelPresence>,
+	mut requester: Requester<NodeBoundsData>,
 	mut pending: ResMut<PendingPresenceLoads>,
 ) {
 	let (entity, mut node) = node.into_inner();
@@ -178,18 +177,16 @@ pub(super) fn update_presence(
 			IncomingPresenceMessage::Cancel(peer, id) => pending.cancel(peer, id, (entity, &mut node, &mut requester)),
 		}
 	}
-	for gathered in node.presence.update(&mut requester, entity) {
-		match gathered {
-			Gathered::Complete(grid, regions) => {
-				let Ok(restriction) = grids.get(grid) else {
-					warn!(?grid, "ignoring source presence for a missing grid");
-					continue;
-				};
-				pending.deliver(grid, &regions, restriction, (entity, &mut node, &mut requester));
-			}
-			// Delivered presence is cancelled right away
-			Gathered::Dirty(..) => {}
-		}
+	for (node_id, bounds) in std::mem::take(&mut node.ready) {
+		let Some(grid) = scene_nodes.entity(node_id) else {
+			warn!(?node_id, "ignoring bounds for a missing scene node");
+			continue;
+		};
+		let Ok(restriction) = grids.get(grid) else {
+			warn!(?node_id, ?grid, "ignoring bounds for a missing grid");
+			continue;
+		};
+		pending.deliver(node_id, bounds, restriction, (entity, &mut node, &mut requester));
 	}
 }
 
@@ -224,7 +221,7 @@ pub(super) fn send_pending_presence(
 pub(super) fn cleanup_disconnected(
 	peer_metadata: Option<Res<NetworkingMetadata>>,
 	node: Single<(Entity, &mut ServerPresenceNode)>,
-	mut requester: Requester<VoxelPresence>,
+	mut requester: Requester<NodeBoundsData>,
 	mut pending: ResMut<PendingPresenceLoads>,
 ) {
 	let Some(peer_metadata) = peer_metadata else { return };

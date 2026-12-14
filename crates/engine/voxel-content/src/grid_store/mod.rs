@@ -12,8 +12,9 @@ use bile_data::{
 	simple::ownership::storage::BileRegisterOwnershipFulfiller,
 	streaming::gather::BileRegisterGather,
 };
+use bile_scene::NodeBoundsParts;
 use voxel_mass::{GridMassParts, VoxelMassPlugin, VoxelMassReaders};
-use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelSourcesPlugin};
+use voxel_sources::{ChunkData, VoxelData, VoxelSourcesPlugin};
 
 #[derive(Default)]
 pub struct VoxelStoreSourcePlugin;
@@ -32,7 +33,7 @@ impl Plugin for VoxelStoreSourcePlugin {
 			VoxelStoreSource::new(mass_readers),
 		));
 		app.register_producer_gather::<VoxelData, VoxelStoreSource>()
-			.register_producer_gather::<VoxelPresence, VoxelStoreSource>()
+			.register_producer_gather::<NodeBoundsParts, VoxelStoreSource>()
 			.register_producer_gather::<GridMassParts, VoxelStoreSource>()
 			.register_ownership_fulfiller::<ChunkData, VoxelStoreSource>()
 			.add_systems(BileDataSchedule, (

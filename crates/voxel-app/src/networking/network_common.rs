@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use bevy::prelude::*;
+use bile_scene::SceneNodeId;
 use lightyear::prelude::*;
 use serde::{Deserialize, Serialize};
 use voxel_lightyear::ReplicateVoxels;
@@ -45,6 +46,7 @@ impl Plugin for NetworkProtocolPlugin {
 		app.component::<NetworkBody>().replicate();
 		app.component::<NetworkGrid>().replicate();
 		app.component::<NetworkTransform>().replicate();
+		app.component::<SceneNodeId>().replicate();
 		app.component::<ReplicateVoxels>().replicate();
 		app.component::<Mass>().replicate();
 		app.component::<CenterOfMass>().replicate();

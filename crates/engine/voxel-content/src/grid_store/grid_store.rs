@@ -93,6 +93,7 @@ impl TileIndexKey for ChunkKey {
 pub struct GridStore {
 	chunks: FxHashMap<IVec3, StoredChunk>,
 	chunk_index: TileIndex<ChunkKey>,
+	bounds: Option<NonZeroRegion>,
 	waiting_requests: Vec<ServingRequest>,
 }
 
@@ -101,6 +102,11 @@ impl GridStore {
 		if !self.chunks.contains_key(&chunk) {
 			self.chunk_index.insert(ChunkKey(chunk));
 			self.chunks.insert(chunk, StoredChunk::new(default_ownership));
+			let region = chunk_region(chunk);
+			self.bounds = Some(match self.bounds {
+				Some(bounds) => NonZeroRegion::from_min_end(bounds.min().min(region.min()), bounds.end().max(region.end())).unwrap(),
+				None => region,
+			});
 		}
 		self.chunks.get_mut(&chunk).unwrap()
 	}
@@ -110,14 +116,7 @@ impl GridStore {
 	}
 
 	pub fn available_area(&self) -> Option<NonZeroRegion> {
-		let mut iter = self.chunks.keys().copied();
-		let first = iter.next()?;
-		let (mut min, mut max) = (first, first);
-		for chunk in iter {
-			min = min.min(chunk);
-			max = max.max(chunk);
-		}
-		NonZeroRegion::from_min_end(chunk_origin(min), chunk_origin(max + IVec3::ONE))
+		self.bounds
 	}
 
 	pub fn save_chunk(&mut self, chunk: IVec3, generation: GridGeneration, voxels: &Voxels) {
@@ -142,6 +141,21 @@ impl GridStore {
 	pub(crate) fn lose_chunk(&mut self, chunk: IVec3, mass_readers: &VoxelMassReaders) -> Option<MassProperties> {
 		let stored = self.chunks.remove(&chunk)?;
 		self.chunk_index.remove(ChunkKey(chunk));
+		if self.chunks.is_empty() {
+			self.bounds = None;
+		} else if let Some(bounds) = self.bounds {
+			let lost = chunk_region(chunk);
+			if lost.min().cmpeq(bounds.min()).any() || lost.end().cmpeq(bounds.end()).any() {
+				let mut iter = self.chunks.keys().copied();
+				let first = iter.next().unwrap();
+				let (mut min, mut max) = (first, first);
+				for c in iter {
+					min = min.min(c);
+					max = max.max(c);
+				}
+				self.bounds = NonZeroRegion::from_min_end(chunk_origin(min), chunk_origin(max + IVec3::ONE));
+			}
+		}
 		(stored.ownership != ChunkOwnership::Unowned).then(|| {
 			stored.get()
 				.and_then(|version| version.voxels())

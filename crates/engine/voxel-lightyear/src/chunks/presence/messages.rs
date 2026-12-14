@@ -1,21 +1,14 @@
-use bevy::ecs::entity::{EntityMapper, MapEntities};
 use bevy::prelude::Event;
-use serde::{Deserialize, Serialize};
 use bile_math::NonZeroRegion;
-use voxel_data::grid::GridId;
+use bile_scene::SceneNodeId;
+use serde::{Deserialize, Serialize};
 
 use crate::chunks::request_id::NetworkRequestId;
 
 #[derive(Event, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PresenceRequest {
 	pub id: NetworkRequestId,
-	pub grid: GridId,
-}
-
-impl MapEntities for PresenceRequest {
-	fn map_entities<M: EntityMapper>(&mut self, entity_mapper: &mut M) {
-		self.grid = entity_mapper.get_mapped(self.grid);
-	}
+	pub node: SceneNodeId,
 }
 
 #[derive(Event, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,14 +19,8 @@ pub(crate) struct PresenceCancel {
 #[derive(Event, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PresenceLoad {
 	pub id: NetworkRequestId,
-	pub grid: GridId,
+	pub node: SceneNodeId,
 	pub region: NonZeroRegion,
-}
-
-impl MapEntities for PresenceLoad {
-	fn map_entities<M: EntityMapper>(&mut self, entity_mapper: &mut M) {
-		self.grid = entity_mapper.get_mapped(self.grid);
-	}
 }
 
 #[derive(Event, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

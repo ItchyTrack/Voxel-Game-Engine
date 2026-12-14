@@ -1,8 +1,8 @@
 use bevy::prelude::*;
 use bevy_trait_query::RegisterExt;
-use bile_data::{BileDataSchedule, BileDataSystemSet, streaming::api::RequesterAPI};
+use bile_data::{BileDataSchedule, BileDataSystemSet, simple::api::RequesterAPI};
+use bile_scene::NodeBoundsData;
 use lightyear::prelude::{AppTriggerExt, NetworkDirection};
-use voxel_sources::VoxelPresence;
 
 mod client;
 mod messages;
@@ -19,12 +19,10 @@ pub(super) struct PresencePlugin {
 impl Plugin for PresencePlugin {
 	fn build(&self, app: &mut App) {
 		app.register_event::<PresenceRequest>()
-			.add_map_entities()
 			.add_direction(NetworkDirection::ClientToServer);
 		app.register_event::<PresenceCancel>()
 			.add_direction(NetworkDirection::ClientToServer);
 		app.register_event::<PresenceLoad>()
-			.add_map_entities()
 			.add_direction(NetworkDirection::ServerToClient);
 		app.register_event::<PresenceLoaded>()
 			.add_direction(NetworkDirection::ServerToClient);
@@ -32,7 +30,7 @@ impl Plugin for PresencePlugin {
 		if self.enable_server {
 			app.world_mut().spawn((Name::new("Server Presence Node"), server::ServerPresenceNode::default()));
 			app.init_resource::<server::PendingPresenceLoads>()
-				.register_component_as::<dyn RequesterAPI<VoxelPresence>, server::ServerPresenceNode>()
+				.register_component_as::<dyn RequesterAPI<NodeBoundsData>, server::ServerPresenceNode>()
 				.add_observer(server::receive_request)
 				.add_observer(server::receive_cancel)
 				.add_systems(BileDataSchedule, server::update_presence.in_set(BileDataSystemSet::Request))

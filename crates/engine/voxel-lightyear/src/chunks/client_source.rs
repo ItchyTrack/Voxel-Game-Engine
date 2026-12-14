@@ -13,11 +13,12 @@ use bile_data::{
 	streaming::{api::StreamId, gather},
 };
 use bile_math::NonZeroRegion;
+use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tile_data::{chunk_of, chunk_origin, chunk_region};
 use voxel_data::{grid::GridId, voxels::Voxels};
-use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelRequest, chunk_ownership_tick};
+use voxel_sources::{ChunkData, VoxelData, VoxelRequest, chunk_ownership_tick};
 use voxel_tasks::CancellationToken;
 
 use super::presence::{ClientPresenceEvent, ClientPresenceRegistry};
@@ -65,8 +66,8 @@ pub(super) struct ClientChunkSourceNode {
 	chunk_streams: FxHashMap<StreamId, ClientChunkStream>,
 	chunk_streams_by_params: FxHashMap<(GridId, IVec3), StreamId>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
-	presence: FxHashMap<StreamId, (GridId, DirtyState)>,
-	immediate_presence_finishes: Vec<(StreamId, GridId)>,
+	pending_bounds: Vec<(StreamId, SceneNodeId, DirtyState)>,
+	bounds_streams: FxHashMap<StreamId, (SceneNodeId, DirtyState, CancellationToken)>,
 }
 
 impl ClientChunkSourceNode {
@@ -82,8 +83,8 @@ impl ClientChunkSourceNode {
 			chunk_streams: FxHashMap::default(),
 			chunk_streams_by_params: FxHashMap::default(),
 			immediate_chunk_passes: Vec::new(),
-			presence: FxHashMap::default(),
-			immediate_presence_finishes: Vec::new(),
+			pending_bounds: Vec::new(),
+			bounds_streams: FxHashMap::default(),
 		}
 	}
 
@@ -230,27 +231,31 @@ impl OwnershipFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
 }
 
-impl gather::ProducingNodeAPI<VoxelPresence> for ClientChunkSourceNode {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelPresence>) {
-		if !self.serves(request.params) {
-			self.immediate_presence_finishes.push((stream_id, request.params));
-			return;
-		}
-		self.presence.insert(stream_id, (request.params, request.allowed_tick));
-		// The presence is not cancelled on its own, it is done when the server finished it
-		self.state.presence.lock().unwrap().request(stream_id, CancellationToken::new(), request.params);
+impl gather::ProducingNodeAPI<NodeBoundsParts> for ClientChunkSourceNode {
+	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
+		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.presence.retain(|_, (stream_grid, allowed_tick)| *stream_grid != *grid || !in_cancel_range(*allowed_tick, latest, oldest));
+	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
+		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+		let cancelled: Vec<_> = self.bounds_streams.iter()
+			.filter(|(_, (stream_node, allowed_tick, _))| *stream_node == *id && in_cancel_range(*allowed_tick, latest, oldest))
+			.map(|(&stream_id, _)| stream_id)
+			.collect();
+		for stream_id in cancelled {
+			if let Some((_, _, cancellation)) = self.bounds_streams.remove(&stream_id) {
+				cancellation.cancel();
+			}
+		}
 	}
 }
 
 pub(super) fn pass_client_data(
 	node: Single<(Entity, &mut ClientChunkSourceNode)>,
+	scene_nodes: Res<SceneNodeIndex>,
 	mut voxels: gather::DataPasser<VoxelData>,
 	mut chunks: simple::api::DataPasser<ChunkData>,
-	mut presence: gather::DataPasser<VoxelPresence>,
+	mut bounds: gather::DataPasser<NodeBoundsParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
@@ -261,8 +266,14 @@ pub(super) fn pass_client_data(
 		}
 		voxels.finish(entity, stream_id, &params);
 	}
-	for (stream_id, grid) in std::mem::take(&mut node.immediate_presence_finishes) {
-		presence.finish(entity, stream_id, &grid);
+	for (stream_id, node_id, allowed_tick) in std::mem::take(&mut node.pending_bounds) {
+		if !scene_nodes.entity(node_id).is_some_and(|grid| node.serves(grid)) {
+			bounds.finish(entity, stream_id, &node_id);
+			continue;
+		}
+		let cancellation = CancellationToken::new();
+		node.bounds_streams.insert(stream_id, (node_id, allowed_tick, cancellation.clone()));
+		node.state.presence.lock().unwrap().request(stream_id, cancellation, node_id);
 	}
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
@@ -302,12 +313,12 @@ pub(super) fn pass_client_data(
 	for event in presence_events {
 		match event {
 			ClientPresenceEvent::Region(stream_id, region) => {
-				let Some(&(grid, _)) = node.presence.get(&stream_id) else { continue };
-				presence.push(entity, stream_id, &grid, DirtyState::UpToDate, region);
+				let Some(&(node_id, _, _)) = node.bounds_streams.get(&stream_id) else { continue };
+				bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, region);
 			}
 			ClientPresenceEvent::Finished(stream_id) => {
-				let Some((grid, _)) = node.presence.remove(&stream_id) else { continue };
-				presence.finish(entity, stream_id, &grid);
+				let Some((node_id, _, _)) = node.bounds_streams.remove(&stream_id) else { continue };
+				bounds.finish(entity, stream_id, &node_id);
 			}
 		}
 	}

@@ -18,7 +18,6 @@ bile-math = { workspace = true }
 bile-data = { workspace = true }
 bile-tiles = { workspace = true }
 bile-scene = { workspace = true }
-bile-region-loader = { workspace = true }
 voxel-trees = { workspace = true }
 voxel-data = { workspace = true }
 voxel-tasks = { workspace = true }

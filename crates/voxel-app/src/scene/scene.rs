@@ -2,6 +2,7 @@ use std::f32::consts::PI;
 
 use bevy::math::{IVec3, Quat, Vec3};
 use bevy::prelude::*;
+use bile_scene::SceneNodeId;
 use voxel_sources::edit::GridEditIdManager;
 use std::path::PathBuf;
 
@@ -98,6 +99,7 @@ fn spawn_sponza(commands: &mut Commands) {
 		.id();
 	let grid = commands.spawn((
 		Transform::IDENTITY,
+		SceneNodeId::new(),
 		Grid::new::<MarchingVoxel>(),
 		GridEditIdManager::default(),
 		VoxFileGrid::<MarchingVoxel>::new(path, Vec3::ZERO),
@@ -119,6 +121,7 @@ fn spawn_church(commands: &mut Commands) {
 		.id();
 	let grid = commands.spawn((
 			Transform::IDENTITY,
+			SceneNodeId::new(),
 			Grid::new::<BasicVoxel>(),
 			GridEditIdManager::default(),
 			VoxFileGrid::<BasicVoxel>::new(path, Vec3::ZERO),

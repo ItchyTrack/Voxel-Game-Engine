@@ -31,7 +31,8 @@ impl Plugin for ChunkSourcePlugin {
 				simple::ownership::storage::BileRegisterOwnershipFulfiller,
 				streaming::gather::BileRegisterGather,
 			};
-			use voxel_sources::{ChunkData, VoxelData, VoxelPresence, VoxelSourcesPlugin};
+			use bile_scene::NodeBoundsParts;
+			use voxel_sources::{ChunkData, VoxelData, VoxelSourcesPlugin};
 
 			if !app.is_plugin_added::<VoxelSourcesPlugin>() {
 				app.add_plugins(VoxelSourcesPlugin);
@@ -40,7 +41,7 @@ impl Plugin for ChunkSourcePlugin {
 			let node = ClientChunkSourceNode::new(&client_chunk_source);
 			app.insert_resource(client_chunk_source)
 				.register_producer_gather::<VoxelData, ClientChunkSourceNode>()
-				.register_producer_gather::<VoxelPresence, ClientChunkSourceNode>()
+				.register_producer_gather::<NodeBoundsParts, ClientChunkSourceNode>()
 				.register_ownership_fulfiller::<ChunkData, ClientChunkSourceNode>()
 				.add_observer(client_source::register_remote_voxel_grid)
 				.add_systems(BileDataSchedule, client_source::pass_client_data.in_set(BileDataSystemSet::PassData));
