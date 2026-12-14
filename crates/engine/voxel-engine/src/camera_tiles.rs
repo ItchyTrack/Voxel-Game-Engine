@@ -23,7 +23,7 @@ pub struct CameraTileSettings {
 
 impl Default for CameraTileSettings {
 	fn default() -> Self {
-		Self { max_lod: 6, near_radius_chunks: 5, rings_per_lod: 5 }
+		Self { max_lod: 16, near_radius_chunks: 5, rings_per_lod: 5 }
 	}
 }
 
