@@ -103,7 +103,7 @@ fn update_ray_occupancy_requests(
 			let local_origin = inverse_rotation * (ray.origin - grid_transform.translation);
 			let local_direction = inverse_rotation * ray.direction;
 			for_each_ray_chunk(local_origin, local_direction, RAY_OCCUPANCY_DISTANCE, |chunk| {
-				if !bounds.region().contains(chunk_origin(chunk)) { return; }
+				if !bounds.region().intersects(chunk_region(chunk)) { return; }
 				desired.insert(RayOccupancyRequest {
 					requester: ray.requester,
 					grid,
