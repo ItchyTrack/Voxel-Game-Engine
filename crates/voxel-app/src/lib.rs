@@ -222,7 +222,7 @@ fn setup(mut commands: Commands) {
 	commands.spawn((
 		Camera3d::default(),
 		Projection::Perspective(PerspectiveProjection {
-			far: 100_000.0,
+			far: 100_000_000.0,
 			..default()
 		}),
 		Hdr,

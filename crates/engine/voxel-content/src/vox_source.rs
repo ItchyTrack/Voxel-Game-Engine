@@ -224,7 +224,7 @@ impl<T: VoxMaterialVoxel> VoxFileSourceInner<T> {
 	}
 
 	fn ensure_file_loaded(&self, path: &PathBuf) {
-		if let Some(cache)= self.files.read().unwrap().get(path) && cache.load_attempted{
+		if let Some(cache)= self.files.read().unwrap().get(path) && cache.load_attempted {
 			return;
 		}
 

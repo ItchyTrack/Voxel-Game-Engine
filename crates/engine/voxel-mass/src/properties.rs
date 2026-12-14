@@ -31,39 +31,48 @@ impl MassProperties {
 		Self::sum([self, other])
 	}
 
-	pub fn sum(parts: impl IntoIterator<Item = Self, IntoIter: Clone>) -> Self {
+	pub fn sum(parts: impl IntoIterator<Item = Self>) -> Self {
 		Self::combine(parts.into_iter().map(|part| (part, 1)))
 	}
 
 	/// Applies replacements together so source handoffs cannot cause intermediate mass underflow.
-	pub fn replaced(self, updates: impl IntoIterator<Item = (Self, Self), IntoIter: Clone>) -> Self {
+	pub fn replaced(self, updates: impl IntoIterator<Item = (Self, Self)>) -> Self {
 		Self::combine(std::iter::once((self, 1)).chain(
 			updates.into_iter().flat_map(|(before, after)| [(before, -1), (after, 1)]),
 		))
 	}
 
-	fn combine(parts: impl Iterator<Item = (Self, i128)> + Clone) -> Self {
-		let reference = parts.clone().find(|(part, _)| part.mass.0 != 0)
-			.map_or(DVec3::ZERO, |(part, _)| part.center_of_mass.0);
+	fn combine(parts: impl IntoIterator<Item = (Self, i128)>) -> Self {
+		let mut reference = None;
 		let mut mass = 0i128;
 		let mut weighted_offset = DVec3::ZERO;
-		for (part, sign) in parts.clone() {
-			let signed_mass = i128::from(part.mass.0) * sign;
-			mass = mass + signed_mass;
-			weighted_offset += (part.center_of_mass.0 - reference) * signed_mass as f64;
-		}
-		let mass = u64::try_from(mass).expect("mass underflow or overflow");
-		if mass == 0 { return Self::ZERO; }
-		let center = reference + weighted_offset / mass as f64;
 		let mut inertia = InertiaTensor::ZERO;
+
 		for (part, sign) in parts {
 			if part.mass.0 == 0 { continue; }
-			let shifted = part.rotational_inertia.0.move_from_center_of_mass(
-				&(part.center_of_mass.0 - center), part.mass.0 as f64,
-			);
-			if sign > 0 { inertia += shifted; } else { inertia -= shifted; }
+			let ref_pos = *reference.get_or_insert(part.center_of_mass.0);
+			let offset = part.center_of_mass.0 - ref_pos;
+
+			let signed_mass = i128::from(part.mass.0) * sign;
+			mass += signed_mass;
+			weighted_offset += offset * signed_mass as f64;
+
+			let shifted = part.rotational_inertia.0.move_from_center_of_mass(&offset, part.mass.0 as f64);
+			if sign.is_positive() { inertia += shifted; } else { inertia -= shifted; }
 		}
-		Self { mass: Mass(mass), center_of_mass: CenterOfMass(center), rotational_inertia: RotationalInertia(inertia) }
+
+		let Some(reference) = reference else { return Self::ZERO; };
+		let mass = u64::try_from(mass).expect("mass underflow or overflow");
+		if mass == 0 { return Self::ZERO; }
+
+		let center_offset = weighted_offset / mass as f64;
+		inertia -= InertiaTensor::ZERO.move_from_center_of_mass(&center_offset, mass as f64);
+
+		Self {
+			mass: Mass(mass),
+			center_of_mass: CenterOfMass(reference + center_offset),
+			rotational_inertia: RotationalInertia(inertia),
+		}
 	}
 }
 

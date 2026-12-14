@@ -1,4 +1,5 @@
 use bevy::{math::{DMat3, DVec3}, prelude::*};
+use smallvec::SmallVec;
 use tracy_client::span;
 use bile_math::NonZeroRegion;
 use voxel_data::voxels::{VoxelRef, VoxelType, Voxels};
@@ -502,7 +503,8 @@ pub(super) fn planet_region_mass_properties(
 		return Some(MassProperties::ZERO);
 	};
 	let origin = overlap.min();
-	let mut boxes = Vec::new();
+	const BATCH_SIZE: usize = 20;
+	let mut boxes = SmallVec::<[MassProperties; BATCH_SIZE]>::new();
 	for_each_region_box(tile, origin, 1, overlap.size(), cancellation, |x, y, z, w, h, d| {
 		boxes.push(box_mass_properties(
 			DVec3::new(f64::from(origin.x + x as i32), f64::from(origin.y + y as i32), f64::from(origin.z + z as i32)),
@@ -510,9 +512,13 @@ pub(super) fn planet_region_mass_properties(
 			h as u64,
 			d as u64,
 		));
+		if boxes.len() == BATCH_SIZE {
+			let mass_properties = MassProperties::sum(boxes.drain(..));
+			boxes.push(mass_properties);
+		}
 	});
 	if cancellation.is_cancelled() { return None; }
-	let total = MassProperties::sum(boxes);
+	let total = MassProperties::sum(boxes.drain(..));
 	assert!(total.rotational_inertia.0.mat.is_finite(), "planet mass estimate has non-finite inertia");
 	Some(total)
 }

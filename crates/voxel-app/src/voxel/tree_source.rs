@@ -1,7 +1,4 @@
-use std::{
-	collections::{HashMap, HashSet},
-	sync::{Arc, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 
 use bevy::prelude::*;
 use basic_voxel::{BasicVoxel, LodVoxel, downsample_region};
@@ -151,7 +148,7 @@ struct TreeSource {
 	given_chunks: FxHashSet<IVec3>,
 	grid: Arc<OnceLock<GridId>>,
 	bounds: NonZeroRegion,
-	chunks: Arc<HashMap<IVec3, Voxels>>,
+	chunks: Arc<FxHashMap<IVec3, Voxels>>,
 	mass: MassProperties,
 	sender: Sender<TreeMessage>,
 	receiver: Receiver<TreeMessage>,
@@ -171,7 +168,7 @@ impl TreeSource {
 	fn new(
 		grid: Arc<OnceLock<GridId>>,
 		bounds: NonZeroRegion,
-		chunks: Arc<HashMap<IVec3, Voxels>>,
+		chunks: Arc<FxHashMap<IVec3, Voxels>>,
 		mass: MassProperties,
 	) -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
@@ -271,7 +268,7 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 				merged
 			} else {
 				// Skipping the fetch keeps the hole exact at every LOD, unlike punching the result.
-				let owned_chunks: HashSet<_> = owned_chunks.into_iter().collect();
+				let owned_chunks: FxHashSet<_> = owned_chunks.into_iter().collect();
 				downsample_region(region, lod as f32, |chunk| {
 					owned_chunks.contains(&chunk)
 						.then(|| chunks.get(&chunk).cloned())
@@ -480,8 +477,8 @@ fn build_tree_model(settings: TreeSettings) -> TreeModel {
 	TreeModel { branches, leaves, settings }
 }
 
-fn generate_tree_chunks(settings: TreeSettings) -> HashMap<IVec3, Voxels> {
-	let mut points_by_chunk = HashMap::<IVec3, Vec<(UVec3, BasicVoxel)>>::new();
+fn generate_tree_chunks(settings: TreeSettings) -> FxHashMap<IVec3, Voxels> {
+	let mut points_by_chunk = FxHashMap::<IVec3, Vec<(UVec3, BasicVoxel)>>::default();
 	for (position, voxel) in generate_tree_voxels(settings) {
 		let chunk = chunk_of(position);
 		points_by_chunk.entry(chunk).or_default().push(((position - chunk_origin(chunk)).as_uvec3(), voxel));
@@ -494,12 +491,12 @@ fn generate_tree_chunks(settings: TreeSettings) -> HashMap<IVec3, Voxels> {
 	}).collect()
 }
 
-fn generate_tree_voxels(settings: TreeSettings) -> HashMap<IVec3, BasicVoxel> {
+fn generate_tree_voxels(settings: TreeSettings) -> FxHashMap<IVec3, BasicVoxel> {
 	rasterize_tree_voxels(&build_tree_model(settings))
 }
 
-fn rasterize_tree_voxels(model: &TreeModel) -> HashMap<IVec3, BasicVoxel> {
-	let mut voxels = HashMap::new();
+fn rasterize_tree_voxels(model: &TreeModel) -> FxHashMap<IVec3, BasicVoxel> {
+	let mut voxels = FxHashMap::default();
 	for branch in &model.branches {
 		rasterize_segment(&mut voxels, branch.start, branch.end, branch.radius);
 	}
@@ -592,7 +589,7 @@ fn grow_branches(settings: TreeSettings) -> Vec<BranchNode> {
 	nodes
 }
 
-fn rasterize_segment(voxels: &mut HashMap<IVec3, BasicVoxel>, start: Vec3, end: Vec3, radius: f32) {
+fn rasterize_segment(voxels: &mut FxHashMap<IVec3, BasicVoxel>, start: Vec3, end: Vec3, radius: f32) {
 	let delta = end - start;
 	let steps = (delta.length() * 2.0).ceil().max(1.0) as usize;
 	for step in 0..=steps {
@@ -604,7 +601,7 @@ fn rasterize_segment(voxels: &mut HashMap<IVec3, BasicVoxel>, start: Vec3, end: 
 	}
 }
 
-fn rasterize_leaves(voxels: &mut HashMap<IVec3, BasicVoxel>, center: Vec3, radius: f32, seed: u64) {
+fn rasterize_leaves(voxels: &mut FxHashMap<IVec3, BasicVoxel>, center: Vec3, radius: f32, seed: u64) {
 	let extent = radius.ceil() as i32;
 	let center_voxel = center.round().as_ivec3();
 	for z in -extent..=extent {
@@ -625,7 +622,7 @@ fn rasterize_leaves(voxels: &mut HashMap<IVec3, BasicVoxel>, center: Vec3, radiu
 	}
 }
 
-fn rasterize_sphere(voxels: &mut HashMap<IVec3, BasicVoxel>, center: Vec3, radius: f32, voxel: impl Fn(IVec3) -> BasicVoxel) {
+fn rasterize_sphere(voxels: &mut FxHashMap<IVec3, BasicVoxel>, center: Vec3, radius: f32, voxel: impl Fn(IVec3) -> BasicVoxel) {
 	let extent = radius.ceil() as i32;
 	let center_voxel = center.round().as_ivec3();
 	for z in -extent..=extent {

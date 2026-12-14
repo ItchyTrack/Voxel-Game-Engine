@@ -41,6 +41,7 @@ bytemuck = { version = "1.24", features = ["derive"] }
 bitflags = "2.13"
 tracy-client = { version = "0.18.4", default-features = false }
 rustc-hash = "2.1.2"
+smallvec = "1.15"
 tokio = "1"
 futures = "0.3.32"
 getrandom = { version = "0.4", features = ["wasm_js"] }
