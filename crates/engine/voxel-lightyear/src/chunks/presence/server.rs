@@ -66,48 +66,63 @@ pub(super) struct PendingPresenceLoads {
 type PresenceRequester<'w, 's, 'a> = (Entity, &'a mut ServerPresenceNode, &'a mut Requester<'w, 's, NodeBoundsData>);
 
 impl PendingPresenceLoads {
-	fn request(&mut self, peer: PeerId, request: PresenceRequest, (entity, presence, requester): PresenceRequester) {
+	fn request(&mut self, peer: PeerId, request: PresenceRequest, cancelled_out: &mut Vec<SceneNodeId>, requested_out: &mut Vec<SceneNodeId>) {
 		let owner = PresenceOwner { peer, id: request.id };
 		if self.cancelled.remove(&owner) { return; }
-		self.remove_owner(owner, (entity, &mut *presence, &mut *requester));
+		if let Some(cancelled) = self.remove_owner_internal(owner) {
+			cancelled_out.push(cancelled);
+		}
 		self.by_owner.insert(owner, request.node);
 		let owners = self.owners_by_node.entry(request.node).or_default();
 		let first = owners.is_empty();
 		owners.insert(owner);
-		if first
-			&& let Some((bounds, _)) = requester.request(entity, &[Request::new(request.node, DirtyState::UpToDate)])[0]
-		{
-			presence.ready.push((request.node, bounds));
+		if first {
+			requested_out.push(request.node);
 		}
 	}
 
-	fn cancel(&mut self, peer: PeerId, id: NetworkRequestId, requester: PresenceRequester) {
+	fn cancel(&mut self, peer: PeerId, id: NetworkRequestId, cancelled_out: &mut Vec<SceneNodeId>) {
 		let owner = PresenceOwner { peer, id };
-		if !self.remove_owner(owner, requester) {
-			self.cancelled.insert(owner);
+		match self.remove_owner_state(owner) {
+			Some(Some(cancelled)) => cancelled_out.push(cancelled),
+			Some(None) => {}
+			None => { self.cancelled.insert(owner); }
 		}
 	}
 
-	fn remove_owner(&mut self, owner: PresenceOwner, (entity, _, requester): PresenceRequester) -> bool {
+	fn remove_owner_state(&mut self, owner: PresenceOwner) -> Option<Option<SceneNodeId>> {
 		self.outgoing.retain(|message| message.owner() != owner);
-		let Some(node) = self.by_owner.remove(&owner) else { return false };
+		let node = self.by_owner.remove(&owner)?;
 		if let Some(owners) = self.owners_by_node.get_mut(&node) {
 			owners.remove(&owner);
 			if owners.is_empty() {
 				self.owners_by_node.remove(&node);
-				requester.cancel(entity, &[CancelArgs { params: &node, latest: DirtyState::UpToDate, oldest: None }]);
+				return Some(Some(node));
 			}
 		}
-		true
+		Some(None)
 	}
 
-	fn remove_disconnected(&mut self, connected: impl Fn(PeerId) -> bool, (entity, presence, requester): PresenceRequester) {
+	fn remove_owner_internal(&mut self, owner: PresenceOwner) -> Option<SceneNodeId> {
+		self.remove_owner_state(owner).flatten()
+	}
+
+	fn remove_disconnected(&mut self, connected: impl Fn(PeerId) -> bool, (entity, _, requester): PresenceRequester) {
 		let disconnected: Vec<_> = self.by_owner.keys()
 			.filter(|owner| !connected(owner.peer))
 			.copied()
 			.collect();
+		let mut to_cancel = Vec::new();
 		for owner in disconnected {
-			self.remove_owner(owner, (entity, &mut *presence, &mut *requester));
+			if let Some(node) = self.remove_owner_internal(owner) {
+				to_cancel.push(node);
+			}
+		}
+		if !to_cancel.is_empty() {
+			let cancels: Vec<_> = to_cancel.iter()
+				.map(|node| CancelArgs { params: node, latest: DirtyState::UpToDate, oldest: None })
+				.collect();
+			requester.cancel(entity, &cancels);
 		}
 		self.cancelled.retain(|owner| connected(owner.peer));
 		self.outgoing.retain(|message| connected(message.owner().peer));
@@ -119,10 +134,8 @@ impl PendingPresenceLoads {
 		node_id: SceneNodeId,
 		bounds: Option<NodeBounds>,
 		restriction: Option<&ReplicateVoxelsRestriction>,
-		(entity, _, requester): PresenceRequester,
-	) {
-		let Some(owners) = self.owners_by_node.remove(&node_id) else { return };
-		requester.cancel(entity, &[CancelArgs { params: &node_id, latest: DirtyState::UpToDate, oldest: None }]);
+	) -> bool {
+		let Some(owners) = self.owners_by_node.remove(&node_id) else { return false };
 		for owner in owners {
 			self.by_owner.remove(&owner);
 			if let Some(region) = bounds.map(|b| b.region()) {
@@ -145,6 +158,7 @@ impl PendingPresenceLoads {
 				loaded: PresenceLoaded { id: owner.id },
 			});
 		}
+		true
 	}
 }
 
@@ -172,12 +186,46 @@ pub(super) fn update_presence(
 	mut pending: ResMut<PendingPresenceLoads>,
 ) {
 	let (entity, mut node) = node.into_inner();
+	let mut cancelled_nodes = Vec::new();
+	let mut requested_nodes = Vec::new();
 	for message in std::mem::take(&mut pending.incoming) {
 		match message {
-			IncomingPresenceMessage::Request(peer, request) => pending.request(peer, request, (entity, &mut node, &mut requester)),
-			IncomingPresenceMessage::Cancel(peer, id) => pending.cancel(peer, id, (entity, &mut node, &mut requester)),
+			IncomingPresenceMessage::Request(peer, request) => {
+				pending.request(peer, request, &mut cancelled_nodes, &mut requested_nodes);
+			}
+			IncomingPresenceMessage::Cancel(peer, id) => {
+				pending.cancel(peer, id, &mut cancelled_nodes);
+			}
 		}
 	}
+	// Only cancel nodes that were not immediately re-requested in the same batch; still-unowned ones are checked cleanly.
+	let to_cancel: Vec<_> = cancelled_nodes.into_iter()
+		.filter(|id| !pending.owners_by_node.contains_key(id))
+		.collect();
+	if !to_cancel.is_empty() {
+		let cancels: Vec<_> = to_cancel.iter()
+			.map(|id| CancelArgs { params: id, latest: DirtyState::UpToDate, oldest: None })
+			.collect();
+		requester.cancel(entity, &cancels);
+	}
+	if !requested_nodes.is_empty() {
+		// Deduplicate in case a node was cancelled and requested again above.
+		let mut unique_reqs: Vec<Request<NodeBoundsData>> = Vec::new();
+		for id in requested_nodes {
+			if pending.owners_by_node.contains_key(&id) && !unique_reqs.iter().any(|r| r.params == id) {
+				unique_reqs.push(Request::new(id, DirtyState::UpToDate));
+			}
+		}
+		if !unique_reqs.is_empty() {
+			let results = requester.request(entity, &unique_reqs);
+			for (req, result) in unique_reqs.into_iter().zip(results) {
+				if let Some((bounds, _)) = result {
+					node.ready.push((req.params, bounds));
+				}
+			}
+		}
+	}
+	let mut delivered_cancels = Vec::new();
 	for (node_id, bounds) in std::mem::take(&mut node.ready) {
 		let Some(grid) = scene_nodes.entity(node_id) else {
 			warn!(?node_id, "ignoring bounds for a missing scene node");
@@ -187,7 +235,15 @@ pub(super) fn update_presence(
 			warn!(?node_id, ?grid, "ignoring bounds for a missing grid");
 			continue;
 		};
-		pending.deliver(node_id, bounds, restriction, (entity, &mut node, &mut requester));
+		if pending.deliver(node_id, bounds, restriction) {
+			delivered_cancels.push(node_id);
+		}
+	}
+	if !delivered_cancels.is_empty() {
+		let cancels: Vec<_> = delivered_cancels.iter()
+			.map(|id| CancelArgs { params: id, latest: DirtyState::UpToDate, oldest: None })
+			.collect();
+		requester.cancel(entity, &cancels);
 	}
 }
 

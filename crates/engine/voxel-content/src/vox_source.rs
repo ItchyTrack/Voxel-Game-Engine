@@ -200,32 +200,18 @@ impl<T: VoxMaterialVoxel> VoxFileSource<T> {
 		}
 	}
 
-	fn mark_in_flight_dirty(&mut self, grid: GridId, region: NonZeroRegion, tick: u64) {
-		let Some(index) = self.requests.get(&grid) else { return };
-		let mut overlapping = Vec::new();
-		index.for_each_overlapping(region, |request| overlapping.push(request));
-		for request in overlapping {
-			for stream_id in self.by_params.get(&request).into_iter().flatten() {
-				if let Some(stream) = self.streams.get_mut(stream_id)
+	fn mark_in_flight_dirty_regions(&mut self, grid: GridId, regions: &[NonZeroRegion], tick: u64) {
+		let Self { requests, by_params, streams, .. } = self;
+		let Some(index) = requests.get(&grid) else { return };
+		index.for_each_overlapping_any(regions, |request| {
+			for stream_id in by_params.get(&request).into_iter().flatten() {
+				if let Some(stream) = streams.get_mut(stream_id)
 					&& !stream.finished
 				{
 					stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
 				}
 			}
-		}
-	}
-
-	fn remove_stream(&mut self, stream_id: StreamId) {
-		let Some(stream) = self.streams.remove(&stream_id) else { return };
-		stream.cancellation.cancel();
-		let Some(streams) = self.by_params.get_mut(&stream.request) else { return };
-		streams.remove(&stream_id);
-		if !streams.is_empty() { return; }
-		self.by_params.remove(&stream.request);
-		if let Some(index) = self.requests.get_mut(&stream.request.grid) {
-			index.remove(stream.request);
-			if index.is_empty() { self.requests.remove(&stream.request.grid); }
-		}
+		});
 	}
 }
 
@@ -404,6 +390,7 @@ impl<T: VoxMaterialVoxel> VoxFileSourceInner<T> {
 
 impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<T> {
 	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+		let mut added_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 		for req in requests {
 			let stream_id = req.stream_id;
 			let request = &req.request;
@@ -420,8 +407,11 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<
 				dirty_state: DirtyState::UpToDate,
 				finished: false,
 			});
-			self.by_params.entry(params).or_default().insert(stream_id);
-			self.requests.entry(params.grid).or_default().insert(params);
+			let entry = self.by_params.entry(params).or_default();
+			if entry.is_empty() {
+				added_requests.push(params);
+			}
+			entry.insert(stream_id);
 
 			let guard = VoxFinishGuard { stream_id, sender: self.sender.clone() };
 			if let Some(file) = binding.file.get() {
@@ -471,16 +461,40 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<
 				}
 			});
 		}
+		if !added_requests.is_empty() {
+			added_requests.sort_by_key(|req| req.grid);
+			for chunk in added_requests.chunk_by(|a, b| a.grid == b.grid) {
+				self.requests.entry(chunk[0].grid).or_default().insert_batch(chunk.iter().copied());
+			}
+		}
 	}
 
 	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, VoxelData>]) {
+		let mut removed_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 		for &StreamCancelArgs { params, latest, oldest } in cancels {
-			let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
-				.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
-				.copied()
-				.collect();
-			for stream in cancelled {
-				self.remove_stream(stream);
+			let Some(streams) = self.by_params.get_mut(params) else { continue };
+			streams.retain(|stream_id| {
+				let cancel = self.streams.get(stream_id).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest));
+				if cancel && let Some(stream) = self.streams.remove(stream_id) {
+					stream.cancellation.cancel();
+				}
+				!cancel
+			});
+			if streams.is_empty() {
+				self.by_params.remove(params);
+				removed_requests.push(*params);
+			}
+		}
+		if !removed_requests.is_empty() {
+			removed_requests.sort_by_key(|req| req.grid);
+			for chunk in removed_requests.chunk_by(|a, b| a.grid == b.grid) {
+				let grid = chunk[0].grid;
+				if let Some(index) = self.requests.get_mut(&grid) {
+					index.remove_batch(chunk.iter().copied());
+					if index.is_empty() {
+						self.requests.remove(&grid);
+					}
+				}
 			}
 		}
 	}
@@ -547,11 +561,21 @@ impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
 impl<T: VoxMaterialVoxel> OwnershipFulfillerAPI<ChunkData> for VoxFileSource<T> {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
 		let tick = chunk_ownership_tick(ownership_params);
+		let mut lost_regions: SmallVec<[(GridId, NonZeroRegion); 8]> = SmallVec::new();
 		for &&(grid, chunk) in params {
 			if self.given_chunks.entry(grid).or_default().insert(chunk) {
 				self.pending_mass_transfers.insert((grid, chunk));
-				self.mark_in_flight_dirty(grid, chunk_region(chunk), tick);
+				lost_regions.push((grid, chunk_region(chunk)));
 			}
+		}
+		if lost_regions.is_empty() { return; }
+		lost_regions.sort_by_key(|(grid, _)| *grid);
+		let mut regions: SmallVec<[NonZeroRegion; 8]> = SmallVec::new();
+		for chunk in lost_regions.chunk_by(|a, b| a.0 == b.0) {
+			let grid = chunk[0].0;
+			regions.clear();
+			regions.extend(chunk.iter().map(|&(_, region)| region));
+			self.mark_in_flight_dirty_regions(grid, &regions, tick);
 		}
 	}
 
@@ -622,10 +646,18 @@ fn dirty_vox_source<T: VoxMaterialVoxel>(
 ) {
 	let node = &mut *node;
 	let mass_tick = mass.current_tick();
-	for (grid, removed) in std::mem::take(&mut node.pending_mass_removals) {
-		if !node.inner.bindings.read().unwrap().contains_key(&grid) { continue; }
-		let delta = MassDelta { removed, ..default() };
-		mass.mark_dirty(&[StreamDirtyDataArgs { params: &grid, last_clean_tick: mass_tick, diff: Some(&delta) }]);
+	let pending = std::mem::take(&mut node.pending_mass_removals);
+	if pending.is_empty() { return; }
+	let bindings = node.inner.bindings.read().unwrap();
+	let mass_dirties: SmallVec<[(GridId, MassDelta); 8]> = pending.into_iter()
+		.filter(|(grid, _)| bindings.contains_key(grid))
+		.map(|(grid, removed)| (grid, MassDelta { removed, ..default() }))
+		.collect();
+	if !mass_dirties.is_empty() {
+		let dirtied: SmallVec<[StreamDirtyDataArgs<'_, GridMassParts>; 8]> = mass_dirties.iter()
+			.map(|(grid, delta)| StreamDirtyDataArgs { params: grid, last_clean_tick: mass_tick, diff: Some(delta) })
+			.collect();
+		mass.mark_dirty(&dirtied);
 	}
 }
 
@@ -655,16 +687,18 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
+	let mut bound_pushes: SmallVec<[(StreamId, SceneNodeId, NonZeroRegion); 8]> = SmallVec::new();
+	let mut bound_finishes: SmallVec<[(StreamId, SceneNodeId); 8]> = SmallVec::new();
 	for (stream_id, node_id, allowed_tick) in std::mem::take(&mut node.pending_bounds) {
 		let Some(binding) = scene_nodes.entity(node_id).and_then(|grid| node.inner.binding(grid)) else {
-			bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
+			bound_finishes.push((stream_id, node_id));
 			continue;
 		};
 		if let Some(file) = binding.file.get() {
 			if let Some(region) = file.available_area.map(|area| chunk_aligned(area.translated(binding.binding.offset))) {
-				bounds.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &node_id, dirty_state: DirtyState::UpToDate, data: region })]);
+				bound_pushes.push((stream_id, node_id, region));
 			}
-			bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
+			bound_finishes.push((stream_id, node_id));
 		} else {
 			let cancellation = CancellationToken::new();
 			let sender = node.sender.clone();
@@ -679,50 +713,118 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 			});
 		}
 	}
-	for (stream_id, grid, _) in std::mem::take(&mut node.pending_mass) {
-		if let Some(mut part) = node.grid_mass(grid, &readers) {
-			if let Some(&given_away) = node.given_away_mass.get(&grid) {
-				part.properties = part.properties.replaced([(given_away, MassProperties::ZERO)]);
+
+	let pending_mass = std::mem::take(&mut node.pending_mass);
+	if !pending_mass.is_empty() {
+		let mut mass_pushes: SmallVec<[(StreamId, GridId, MassPart); 8]> = SmallVec::new();
+		for &(stream_id, grid, _) in &pending_mass {
+			if let Some(mut part) = node.grid_mass(grid, &readers) {
+				if let Some(&given_away) = node.given_away_mass.get(&grid) {
+					part.properties = part.properties.replaced([(given_away, MassProperties::ZERO)]);
+				}
+				mass_pushes.push((stream_id, grid, part));
 			}
-			mass.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &grid, dirty_state: DirtyState::UpToDate, data: part })]);
 		}
-		mass.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &grid }]);
+		if !mass_pushes.is_empty() {
+			let mut pushes: SmallVec<[Option<GatherPushArgs<'_, GridMassParts>>; 8]> = mass_pushes.iter()
+				.map(|(stream_id, grid, part)| Some(GatherPushArgs {
+					source_entity: entity,
+					stream_id: *stream_id,
+					params: grid,
+					dirty_state: DirtyState::UpToDate,
+					data: *part,
+				}))
+				.collect();
+			mass.push(&mut pushes);
+		}
+		let finishes: SmallVec<[GatherFinishArgs<'_, GridMassParts>; 8]> = pending_mass.iter()
+			.map(|(stream_id, grid, _)| GatherFinishArgs { source_entity: entity, stream_id: *stream_id, params: grid })
+			.collect();
+		mass.finish(&finishes);
 	}
-	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
-		voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &params }]);
-	}
+
+	let mut voxel_pushes: SmallVec<[(StreamId, VoxelRequest, DirtyState, Option<Arc<VoxelRegionResult>>); 8]> = SmallVec::new();
+	let mut voxel_finishes = std::mem::take(&mut node.immediate_finishes);
+	let mut chunk_passes: SmallVec<[((GridId, IVec3), Option<Option<Arc<Voxels>>>); 8]> = SmallVec::new();
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		finish_vox_chunk_transfer(node, &readers, params.0, params.1, &data);
-		chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state: DirtyState::UpToDate, data })]);
+		chunk_passes.push((params, Some(data)));
 	}
 	let messages: Vec<_> = node.receiver.try_iter().collect();
 	for message in messages {
 		match message {
 			VoxMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxels.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &stream.request, dirty_state: stream.dirty_state, data: Arc::new(result) })]);
+				voxel_pushes.push((stream_id, stream.request, stream.dirty_state, Some(Arc::new(result))));
 			}
 			VoxMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &stream.request }]);
+				voxel_finishes.push((stream_id, stream.request));
 			}
 			VoxMessage::Chunk(params, id, data) => {
 				if node.chunk_requests.get(&params).is_some_and(|state| state.id == id) {
 					node.chunk_requests.remove(&params);
 					finish_vox_chunk_transfer(node, &readers, params.0, params.1, &data);
-					chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state: DirtyState::UpToDate, data })]);
+					chunk_passes.push((params, Some(data)));
 				}
 			}
 			VoxMessage::Bounds(stream_id, node_id, region) => {
 				if node.bounds_streams.remove(&stream_id).is_some() {
 					if let Some(region) = region {
-						bounds.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &node_id, dirty_state: DirtyState::UpToDate, data: region })]);
+						bound_pushes.push((stream_id, node_id, region));
 					}
-					bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
+					bound_finishes.push((stream_id, node_id));
 				}
 			}
 		}
+	}
+	if !bound_pushes.is_empty() {
+		let mut pushes: SmallVec<[Option<GatherPushArgs<'_, NodeBoundsParts>>; 8]> = bound_pushes.iter()
+			.map(|(stream_id, node_id, region)| Some(GatherPushArgs {
+				source_entity: entity,
+				stream_id: *stream_id,
+				params: node_id,
+				dirty_state: DirtyState::UpToDate,
+				data: *region,
+			}))
+			.collect();
+		bounds.push(&mut pushes);
+	}
+	if !bound_finishes.is_empty() {
+		let finishes: SmallVec<[GatherFinishArgs<'_, NodeBoundsParts>; 8]> = bound_finishes.iter()
+			.map(|(stream_id, node_id)| GatherFinishArgs { source_entity: entity, stream_id: *stream_id, params: node_id })
+			.collect();
+		bounds.finish(&finishes);
+	}
+	if !voxel_pushes.is_empty() {
+		let mut pushes: SmallVec<[Option<GatherPushArgs<'_, VoxelData>>; 8]> = voxel_pushes.iter_mut()
+			.map(|(stream_id, params, dirty_state, data)| Some(GatherPushArgs {
+				source_entity: entity,
+				stream_id: *stream_id,
+				params,
+				dirty_state: *dirty_state,
+				data: data.take().expect("Matched voxel push"),
+			}))
+			.collect();
+		voxels.push(&mut pushes);
+	}
+	if !voxel_finishes.is_empty() {
+		let finishes: SmallVec<[GatherFinishArgs<'_, VoxelData>; 8]> = voxel_finishes.iter()
+			.map(|(stream_id, params)| GatherFinishArgs { source_entity: entity, stream_id: *stream_id, params })
+			.collect();
+		voxels.finish(&finishes);
+	}
+	if !chunk_passes.is_empty() {
+		let mut passes: SmallVec<[Option<StoragePassDataArgs<'_, ChunkData>>; 8]> = chunk_passes.iter_mut()
+			.map(|(params, data)| Some(StoragePassDataArgs {
+				fulfiller: entity,
+				params,
+				dirty_state: DirtyState::UpToDate,
+				data: data.take().expect("Matched chunk pass"),
+			}))
+			.collect();
+		chunks.pass_data(&mut passes);
 	}
 }
 

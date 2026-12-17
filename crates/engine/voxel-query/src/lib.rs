@@ -92,14 +92,13 @@ impl OccupancyTileNode {
 		self.building.insert(tile);
 	}
 
-	fn request_voxels(&mut self, voxels: VoxelRequest, entity: Entity, requester: &mut Requester<VoxelData>) {
+	fn mark_tiles_waiting(&mut self, voxels: VoxelRequest) {
 		for tile in self.tiles_by_voxels.get(&voxels).into_iter().flatten() {
 			let Some(state) = self.tiles.get_mut(tile) else { continue };
 			state.build = None;
 			self.building.remove(tile);
 			state.waiting = true;
 		}
-		self.voxels.request_fresh(requester, entity, voxels);
 	}
 }
 
@@ -172,6 +171,8 @@ fn update_occupancy_tiles(
 ) {
 	let (entity, node) = node.into_inner();
 	let node = node.into_inner();
+	let mut to_cancel: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
+	let mut to_request: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 	for event in std::mem::take(&mut node.events) {
 		match event {
 			OccupancyNodeEvent::Request(tile) => {
@@ -184,7 +185,7 @@ fn update_occupancy_tiles(
 				if state.waiting || state.build.is_some() { continue; }
 				let voxels = state.voxels;
 				state.waiting = true;
-				node.voxels.request_fresh(&mut requester, entity, voxels);
+				to_request.push(voxels);
 			}
 			OccupancyNodeEvent::Cancel(tile) => {
 				node.building.remove(&tile);
@@ -193,12 +194,20 @@ fn update_occupancy_tiles(
 				tiles.remove(&tile);
 				if tiles.is_empty() {
 					node.tiles_by_voxels.remove(&state.voxels);
-					node.voxels.cancel(&mut requester, entity, &state.voxels);
+					to_cancel.push(state.voxels);
 				}
 			}
 		}
 	}
+	if !to_cancel.is_empty() {
+		let cancel_refs: SmallVec<[&VoxelRequest; 8]> = to_cancel.iter().collect();
+		node.voxels.cancel(&mut requester, entity, &cancel_refs);
+	}
+	if !to_request.is_empty() {
+		node.voxels.request_fresh(&mut requester, entity, &to_request);
+	}
 
+	let mut rebuild_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 	for gathered in node.voxels.update(&mut requester, entity) {
 		match gathered {
 			Gathered::Complete(voxels, data) => {
@@ -223,12 +232,18 @@ fn update_occupancy_tiles(
 					}
 				}
 				if rebuild {
-					node.request_voxels(voxels, entity, &mut requester);
+					node.mark_tiles_waiting(voxels);
+					rebuild_requests.push(voxels);
 				}
 			}
 		}
 	}
+	if !rebuild_requests.is_empty() {
+		node.voxels.request_fresh(&mut requester, entity, &rebuild_requests);
+	}
 
+	let mut ready_tiles: SmallVec<[OccupancyParams; 8]> = SmallVec::new();
+	let mut ready_outputs: SmallVec<[Option<Option<OccupancyTileData>>; 8]> = SmallVec::new();
 	for tile in std::mem::take(&mut node.building) {
 		let Some(state) = node.tiles.get_mut(&tile) else { continue };
 		let Some(build) = &mut state.build else { continue };
@@ -238,12 +253,20 @@ fn update_occupancy_tiles(
 		};
 		state.build = None;
 		state.passed = true;
-		passer.pass_data(&mut [Some(StoragePassDataArgs {
-			fulfiller: entity,
-			params: &tile,
-			dirty_state: DirtyState::UpToDate,
-			data: output,
-		})]);
+		ready_tiles.push(tile);
+		ready_outputs.push(Some(output));
+	}
+	if !ready_tiles.is_empty() {
+		let mut passes: SmallVec<[Option<StoragePassDataArgs<'_, OccupancyTile>>; 8]> = ready_tiles.iter()
+			.zip(ready_outputs.iter_mut())
+			.map(|(tile, output)| Some(StoragePassDataArgs {
+				fulfiller: entity,
+				params: tile,
+				dirty_state: DirtyState::UpToDate,
+				data: output.take().expect("Matched ready tile output"),
+			}))
+			.collect();
+		passer.pass_data(&mut passes);
 	}
 }
 
@@ -254,9 +277,11 @@ fn dirty_occupancy_tiles(
 	let mut node = node.into_inner();
 	if node.dirtied.is_empty() { return; }
 	let tick = dirtier.current_tick();
-	for (tile, edit) in std::mem::take(&mut node.dirtied) {
-		dirtier.mark_dirty(&[DirtyDataArgs { params: &tile, last_clean_tick: tick, diff: edit.as_ref() }]);
-	}
+	let dirtied_items = std::mem::take(&mut node.dirtied);
+	let dirtied: SmallVec<[DirtyDataArgs<'_, OccupancyTile>; 8]> = dirtied_items.iter()
+		.map(|(tile, edit)| DirtyDataArgs { params: tile, last_clean_tick: tick, diff: edit.as_ref() })
+		.collect();
+	dirtier.mark_dirty(&dirtied);
 }
 
 fn decide_occupancy_components(

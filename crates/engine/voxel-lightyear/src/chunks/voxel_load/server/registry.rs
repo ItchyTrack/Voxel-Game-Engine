@@ -125,12 +125,14 @@ impl PendingVoxelLoads {
 		&mut self,
 		peer: PeerId,
 		request: VoxelLoadRequest,
-		node: (Entity, &mut ServerVoxelLoadNode),
-		requester: &mut Requester<VoxelData>,
+		to_cancel: &mut Vec<VoxelRequest>,
+		to_request: &mut Vec<VoxelRequest>,
 	) {
 		let owner = VoxelLoadOwner { peer, id: request.id };
 		if self.cancelled.remove(&owner) { return; }
-		self.remove_owner(owner, (node.0, &mut *node.1), requester);
+		if let Some(cancelled) = self.remove_owner_internal(owner) {
+			to_cancel.push(cancelled);
+		}
 
 		let key = VoxelRequest {
 			grid: request.key.grid,
@@ -144,7 +146,7 @@ impl PendingVoxelLoads {
 		if load.payloads.is_some() && !load.stale {
 			self.queue_transfer(key, owner);
 		} else {
-			node.1.voxels.request_fresh(requester, node.0, key);
+			to_request.push(key);
 		}
 	}
 
@@ -152,12 +154,13 @@ impl PendingVoxelLoads {
 		&mut self,
 		peer: PeerId,
 		id: NetworkRequestId,
-		node: (Entity, &mut ServerVoxelLoadNode),
-		requester: &mut Requester<VoxelData>,
+		to_cancel: &mut Vec<VoxelRequest>,
 	) {
 		let owner = VoxelLoadOwner { peer, id };
-		if !self.remove_owner(owner, node, requester) {
-			self.cancelled.insert(owner);
+		match self.remove_owner_state(owner) {
+			Some(Some(cancelled)) => to_cancel.push(cancelled),
+			Some(None) => {}
+			None => { self.cancelled.insert(owner); }
 		}
 	}
 
@@ -176,10 +179,25 @@ impl PendingVoxelLoads {
 
 	pub(super) fn update(&mut self, node: (Entity, &mut ServerVoxelLoadNode), requester: &mut Requester<VoxelData>) {
 		let (entity, node) = node;
+		let mut to_cancel = Vec::new();
+		let mut to_request = Vec::new();
 		for message in std::mem::take(&mut self.incoming) {
 			match message {
-				IncomingVoxelMessage::Request(peer, request) => self.request(peer, request, (entity, &mut *node), requester),
-				IncomingVoxelMessage::Cancel(peer, id) => self.cancel(peer, id, (entity, &mut *node), requester),
+				IncomingVoxelMessage::Request(peer, request) => self.request(peer, request, &mut to_cancel, &mut to_request),
+				IncomingVoxelMessage::Cancel(peer, id) => self.cancel(peer, id, &mut to_cancel),
+			}
+		}
+		let cancel_keys: Vec<_> = to_cancel.into_iter()
+			.filter(|key| !self.loads.contains_key(key))
+			.collect();
+		if !cancel_keys.is_empty() {
+			let cancel_refs: Vec<_> = cancel_keys.iter().collect();
+			node.voxels.cancel(requester, entity, &cancel_refs);
+		}
+		if !to_request.is_empty() {
+			to_request.retain(|key| self.loads.contains_key(key));
+			if !to_request.is_empty() {
+				node.voxels.request_fresh(requester, entity, &to_request);
 			}
 		}
 		for gathered in node.voxels.update(requester, entity) {
@@ -227,8 +245,15 @@ impl PendingVoxelLoads {
 			.filter(|owner| !connected(owner.peer))
 			.copied()
 			.collect();
+		let mut to_cancel = Vec::new();
 		for owner in disconnected {
-			self.remove_owner(owner, (entity, &mut *node), requester);
+			if let Some(key) = self.remove_owner_internal(owner) {
+				to_cancel.push(key);
+			}
+		}
+		if !to_cancel.is_empty() {
+			let cancel_refs: Vec<_> = to_cancel.iter().collect();
+			node.voxels.cancel(requester, entity, &cancel_refs);
 		}
 		self.cancelled.retain(|owner| connected(owner.peer));
 		self.edit_streams.retain(|(peer, _), _| connected(*peer));
@@ -306,16 +331,20 @@ impl PendingVoxelLoads {
 		}
 	}
 
-	fn remove_owner(&mut self, owner: VoxelLoadOwner, node: (Entity, &mut ServerVoxelLoadNode), requester: &mut Requester<VoxelData>) -> bool {
+	fn remove_owner_state(&mut self, owner: VoxelLoadOwner) -> Option<Option<VoxelRequest>> {
 		self.outgoing.retain(|message| message.owner() != Some(owner));
-		let Some(key) = self.by_owner.remove(&owner) else { return false };
-		let Some(load) = self.loads.get_mut(&key) else { return true };
+		let key = self.by_owner.remove(&owner)?;
+		let Some(load) = self.loads.get_mut(&key) else { return Some(None) };
 		load.owners.remove(&owner);
 		load.sent.remove(&owner);
 		if load.owners.is_empty() {
 			self.loads.remove(&key);
-			node.1.voxels.cancel(requester, node.0, &key);
+			return Some(Some(key));
 		}
-		true
+		Some(None)
+	}
+
+	fn remove_owner_internal(&mut self, owner: VoxelLoadOwner) -> Option<VoxelRequest> {
+		self.remove_owner_state(owner).flatten()
 	}
 }

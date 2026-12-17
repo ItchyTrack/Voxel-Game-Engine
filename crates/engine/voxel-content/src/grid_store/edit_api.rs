@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
+use smallvec::SmallVec;
 use bile_data::simple::ownership::api::{DataTransferer, TransferArgs};
 use tile_data::{chunk_region, chunks_in};
 use voxel_data::grid::{Grid, GridId};
@@ -104,9 +105,12 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 
 		// Transferred after `begin_acquisition` so the store owns incoming edits and consumer requests while the
 		// previous owner builds the baseline chunk.
-		let mut transferer = self.store.p1();
-		for chunk in acquiring {
-			transferer.transfer(&mut [Some(TransferArgs { to: store_entity, params: (grid, chunk) })]);
+		if !acquiring.is_empty() {
+			let mut transferer = self.store.p1();
+			let mut transfers: SmallVec<[Option<TransferArgs<ChunkData>>; 8]> = acquiring.into_iter()
+				.map(|chunk| Some(TransferArgs { to: store_entity, params: (grid, chunk) }))
+				.collect();
+			transferer.transfer(&mut transfers);
 		}
 		Ok((edit_id, generation))
 	}
