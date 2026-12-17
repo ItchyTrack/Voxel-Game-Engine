@@ -3,8 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bevy::log::warn;
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState,
-	streaming::api::{Requester, SimpleRequesterAPI, StreamId},
+	streaming::api::{DirtyDataArgs, FinishArgs, PushArgs, Requester, SimpleRequesterAPI},
 };
 use lightyear::prelude::PeerId;
 use voxel_data::{compressed_voxels::CompressedVoxels, grid::GridId};
@@ -84,16 +83,23 @@ pub(crate) struct ServerVoxelLoadNode {
 }
 
 impl SimpleRequesterAPI<VoxelData> for ServerVoxelLoadNode {
-	fn push(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
-		self.voxels.push_data(stream_id, params, dirty_state, data);
+	fn push(&mut self, pushes: &mut [Option<PushArgs<'_, VoxelData>>]) {
+		for push in pushes {
+			let Some(PushArgs { stream_id, params, dirty_state, data }) = push.take() else { continue };
+			self.voxels.push_data(stream_id, params, dirty_state, data);
+		}
 	}
 
-	fn finish(&mut self, stream_id: StreamId, params: &VoxelRequest) {
-		self.voxels.finish_data(stream_id, params);
+	fn finish(&mut self, finishes: &[FinishArgs<'_, VoxelData>]) {
+		for finish in finishes {
+			self.voxels.finish_data(finish.stream_id, finish.params);
+		}
 	}
 
-	fn dirty_data(&mut self, params: &VoxelRequest, _last_clean_tick: u64, edit: Option<&VoxelEdit>) {
-		self.voxels.dirty_data(params, edit);
+	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, VoxelData>]) {
+		for dirty in dirtied {
+			self.voxels.dirty_data(dirty.params, dirty.diff);
+		}
 	}
 }
 

@@ -3,18 +3,16 @@ use std::sync::{Arc, OnceLock};
 use bevy::prelude::*;
 use basic_voxel::{BasicVoxel, LodVoxel, downsample_region};
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, Request,
-	cancel_range::in_cancel_range,
-	simple::{
+	BileDataSchedule, BileDataSystemSet, DirtyState, Request, cancel_range::in_cancel_range, simple::{
 		self,
-		api::SimpleFulfillerAPI,
-		ownership::{api::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI}, storage::BileRegisterOwnershipFulfiller},
-	},
-	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
+		api::{CancelArgs as SimpleCancelArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+		ownership::{api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI}, storage::BileRegisterOwnershipFulfiller},
+	}, streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamId, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use voxel_data::{
 	grid::{Grid, GridId},
 	voxels::{VoxelType, Voxels},
@@ -221,126 +219,150 @@ impl TreeSource {
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
-		let params = request.params;
-		if !self.is_mine(params.grid) {
-			self.immediate_finishes.push((stream_id, params));
-			return;
-		}
-		let cancellation = CancellationToken::new();
-		self.streams.insert(stream_id, TreeStream {
-			request: params,
-			allowed_tick: request.allowed_tick,
-			cancellation: cancellation.clone(),
-			dirty_state: DirtyState::UpToDate,
-			finished: false,
-		});
-		self.by_params.entry(params).or_default().insert(stream_id);
-		self.requests.insert(params);
-
-		let guard = TreeFinishGuard { stream_id, sender: self.sender.clone() };
-		let Some(overlap) = params.area.intersection(self.bounds) else { return; };
-		let owned_chunks: Vec<_> = self.chunks.keys()
-			.copied()
-			.filter(|chunk| overlap.intersects(chunk_region(*chunk)) && !self.given_chunks.contains(chunk))
-			.collect();
-		if owned_chunks.is_empty() { return; }
-		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
-
-		let use_raw = match voxel_type {
-			Some(id) if id == BasicVoxel::TYPE_INFO.id && lod == 0 => true,
-			Some(id) if id == LodVoxel::TYPE_INFO.id => false,
-			_ => lod == 0,
-		};
-
-		let chunks = self.chunks.clone();
-		AsyncPriorityTaskPool::get().spawn(1.0, async move {
-			let _guard = guard;
-			let _span = bevy::log::info_span!("TreeSource build").entered();
-			let voxels = if use_raw {
-				let mut merged: Option<Voxels> = None;
-				for &chunk in &owned_chunks {
-					if cancellation.is_cancelled() { break; }
-					if let Some(part) = chunks.get(&chunk) {
-						let offset = chunk_origin(chunk) - region.min();
-						merged.get_or_insert_with(Voxels::new::<BasicVoxel>).merge_from(part, offset);
-					}
-				}
-				merged
-			} else {
-				// Skipping the fetch keeps the hole exact at every LOD, unlike punching the result.
-				downsample_region(
-					region,
-					lod as f32,
-					owned_chunks.iter().filter_map(|chunk| Some((*chunk, chunks.get(chunk)?))),
-				)
-			};
-			if !cancellation.is_cancelled()
-				&& let Some(voxels) = voxels.filter(|voxels| !voxels.is_empty())
-			{
-				let _ = _guard.sender.send(TreeMessage::Voxels(stream_id, VoxelRegionResult { area: region, lod, voxels }));
+	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+		for req in requests {
+			let stream_id = req.stream_id;
+			let request = &req.request;
+			let params = request.params;
+			if !self.is_mine(params.grid) {
+				self.immediate_finishes.push((stream_id, params));
+				continue;
 			}
-		});
+			let cancellation = CancellationToken::new();
+			self.streams.insert(stream_id, TreeStream {
+				request: params,
+				allowed_tick: request.allowed_tick,
+				cancellation: cancellation.clone(),
+				dirty_state: DirtyState::UpToDate,
+				finished: false,
+			});
+			self.by_params.entry(params).or_default().insert(stream_id);
+			self.requests.insert(params);
+
+			let guard = TreeFinishGuard { stream_id, sender: self.sender.clone() };
+			let Some(overlap) = params.area.intersection(self.bounds) else { continue; };
+			let owned_chunks: Vec<_> = self.chunks.keys()
+				.copied()
+				.filter(|chunk| overlap.intersects(chunk_region(*chunk)) && !self.given_chunks.contains(chunk))
+				.collect();
+			if owned_chunks.is_empty() { continue; }
+			let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
+
+			let use_raw = match voxel_type {
+				Some(id) if id == BasicVoxel::TYPE_INFO.id && lod == 0 => true,
+				Some(id) if id == LodVoxel::TYPE_INFO.id => false,
+				_ => lod == 0,
+			};
+
+			let chunks = self.chunks.clone();
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _guard = guard;
+				let _span = bevy::log::info_span!("TreeSource build").entered();
+				let voxels = if use_raw {
+					let mut merged: Option<Voxels> = None;
+					for &chunk in &owned_chunks {
+						if cancellation.is_cancelled() { break; }
+						if let Some(part) = chunks.get(&chunk) {
+							let offset = chunk_origin(chunk) - region.min();
+							merged.get_or_insert_with(Voxels::new::<BasicVoxel>).merge_from(part, offset);
+						}
+					}
+					merged
+				} else {
+					// Skipping the fetch keeps the hole exact at every LOD, unlike punching the result.
+					downsample_region(
+						region,
+						lod as f32,
+						owned_chunks.iter().filter_map(|chunk| Some((*chunk, chunks.get(chunk)?))),
+					)
+				};
+				if !cancellation.is_cancelled()
+					&& let Some(voxels) = voxels.filter(|voxels| !voxels.is_empty())
+				{
+					let _ = _guard.sender.send(TreeMessage::Voxels(stream_id, VoxelRegionResult { area: region, lod, voxels }));
+				}
+			});
+		}
 	}
 
-	fn cancel(&mut self, params: &VoxelRequest, latest: DirtyState, oldest: Option<u64>) {
-		let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
-			.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
-			.copied()
-			.collect();
-		for stream in cancelled {
-			self.remove_stream(stream);
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, VoxelData>]) {
+		for &StreamCancelArgs { params, latest, oldest } in cancels {
+			let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
+				.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+				.copied()
+				.collect();
+			for stream in cancelled {
+				self.remove_stream(stream);
+			}
 		}
 	}
 }
 
 impl SimpleFulfillerAPI<ChunkData> for TreeSource {
-	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
-		let (grid, chunk) = request.params;
-		(self.is_mine(grid) && !self.given_chunks.contains(&chunk)).then_some(1.0)
+	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|request| {
+			let (grid, chunk) = request.params;
+			(self.is_mine(grid) && !self.given_chunks.contains(&chunk)).then_some(1.0)
+		}).collect()
 	}
 
-	fn request(&mut self, request: Request<ChunkData>) {
-		let (grid, chunk) = request.params;
-		let voxels = self.is_mine(grid)
-			.then(|| self.chunks.get(&chunk).cloned().map(Arc::new))
-			.flatten();
-		self.immediate_chunk_passes.push(((grid, chunk), DirtyState::UpToDate, voxels));
+	fn request(&mut self, requests: &mut [Option<Request<ChunkData>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			let (grid, chunk) = request.params;
+			let voxels = self.is_mine(grid)
+				.then(|| self.chunks.get(&chunk).cloned().map(Arc::new))
+				.flatten();
+			self.immediate_chunk_passes.push(((grid, chunk), DirtyState::UpToDate, voxels));
+		}
 	}
 
-	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {
-		self.immediate_chunk_passes.retain(|(pending, dirty_state, _)| *pending != *params || !in_cancel_range(*dirty_state, latest, oldest));
+	fn cancel(&mut self, cancels: &[SimpleCancelArgs<'_, ChunkData>]) {
+		for &SimpleCancelArgs { params, latest, oldest } in cancels {
+			self.immediate_chunk_passes.retain(|(pending, dirty_state, _)| *pending != *params || !in_cancel_range(*dirty_state, latest, oldest));
+		}
 	}
 }
 
 impl OwnershipFulfillerAPI<ChunkData> for TreeSource {
-	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		if self.is_mine(grid) && self.given_chunks.insert(chunk) {
-			self.pending_mass_transfers.insert((grid, chunk));
-			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
+		let tick = chunk_ownership_tick(ownership_params);
+		for &&(grid, chunk) in params {
+			if self.is_mine(grid) && self.given_chunks.insert(chunk) {
+				self.pending_mass_transfers.insert((grid, chunk));
+				self.mark_in_flight_dirty(grid, chunk_region(chunk), tick);
+			}
 		}
 	}
 
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut [Option<GainOwnershipArgs<ChunkData>>]) {}
 }
 
 impl gather::ProducingNodeAPI<NodeBoundsParts> for TreeSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
-		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+		for req in requests {
+			self.pending_bounds.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, NodeBoundsParts>]) {
+		for &StreamCancelArgs { params: id, latest, oldest } in cancels {
+			self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+		}
 	}
 }
 
 impl gather::ProducingNodeAPI<GridMassParts> for TreeSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
-		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<GridMassParts>]) {
+		for req in requests {
+			self.pending_mass.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, GridMassParts>]) {
+		for &StreamCancelArgs { params: grid, latest, oldest } in cancels {
+			self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+		}
 	}
 }
 
@@ -352,7 +374,8 @@ fn dirty_tree_source(
 	let mass_tick = mass.current_tick();
 	for (grid, removed) in std::mem::take(&mut node.pending_mass_removals) {
 		if !node.is_mine(grid) { continue; }
-		mass.mark_dirty(&grid, mass_tick, Some(&MassDelta { removed, ..default() }));
+		let delta = MassDelta { removed, ..default() };
+		mass.mark_dirty(&[StreamDirtyDataArgs { params: &grid, last_clean_tick: mass_tick, diff: Some(&delta) }]);
 	}
 }
 
@@ -369,19 +392,19 @@ fn pass_tree_data(
 	let node = &mut *node;
 	for (stream_id, node_id, _) in std::mem::take(&mut node.pending_bounds) {
 		if scene_nodes.entity(node_id).is_some_and(|grid| node.is_mine(grid)) {
-			bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, node.bounds);
+			bounds.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &node_id, dirty_state: DirtyState::UpToDate, data: node.bounds })]);
 		}
-		bounds.finish(entity, stream_id, &node_id);
+		bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
 	}
 	for (stream_id, grid, _) in std::mem::take(&mut node.pending_mass) {
 		if node.is_mine(grid) {
 			let properties = node.mass.replaced([(node.given_away_mass, MassProperties::ZERO)]);
-			mass.push(entity, stream_id, &grid, DirtyState::UpToDate, MassPart { properties, error: MassError::ZERO });
+			mass.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &grid, dirty_state: DirtyState::UpToDate, data: MassPart { properties, error: MassError::ZERO } })]);
 		}
-		mass.finish(entity, stream_id, &grid);
+		mass.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &grid }]);
 	}
 	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
-		voxels.finish(entity, stream_id, &params);
+		voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &params }]);
 	}
 	for (params, dirty_state, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		if node.pending_mass_transfers.remove(&params)
@@ -391,18 +414,18 @@ fn pass_tree_data(
 			node.given_away_mass = node.given_away_mass.add(removed);
 			node.pending_mass_removals.push((params.0, removed));
 		}
-		chunks.pass_data(entity, &params, dirty_state, data);
+		chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state, data })]);
 	}
 	for message in node.receiver.try_iter() {
 		match message {
 			TreeMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxels.push(entity, stream_id, &stream.request, stream.dirty_state, Arc::new(result));
+				voxels.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &stream.request, dirty_state: stream.dirty_state, data: Arc::new(result) })]);
 			}
 			TreeMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxels.finish(entity, stream_id, &stream.request);
+				voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &stream.request }]);
 			}
 		}
 	}

@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bile_data::{
 	DataType, DirtyState, Request,
-	streaming::api::{Requester, StreamId},
+	streaming::api::{CancelArgs, Requester, StreamId},
 };
 use rustc_hash::FxHashMap;
 
@@ -66,7 +66,7 @@ impl<DT: DataType> StreamGatherer<DT> {
 	/// Requests the data unless it already is.
 	pub fn request(&mut self, requester: &mut Requester<DT>, node: Entity, params: DT::Params) {
 		if self.gathering.contains_key(&params) { return; }
-		let stream = requester.request(Request::new(params.clone(), DirtyState::UpToDate), node);
+		let stream = requester.request(node, &[Request::new(params.clone(), DirtyState::UpToDate)])[0];
 		self.gathering.insert(params, Gathering::new(stream));
 	}
 
@@ -74,15 +74,15 @@ impl<DT: DataType> StreamGatherer<DT> {
 		if self.gathering.remove(params).is_none() { return; }
 		self.dirtied.retain(|(dirtied, _)| dirtied != params);
 		self.finished.retain(|finished| finished != params);
-		requester.cancel(params, DirtyState::UpToDate, None, node);
+		requester.cancel(node, &[CancelArgs { params, latest: DirtyState::UpToDate, oldest: None }]);
 	}
 
 	/// Requests the data again, it is delivered once more.
 	pub fn restart(&mut self, requester: &mut Requester<DT>, node: Entity, params: &DT::Params) {
 		if self.gathering.remove(params).is_none() { return; }
 		self.finished.retain(|finished| finished != params);
-		requester.cancel(params, DirtyState::UpToDate, None, node);
-		let stream = requester.request(Request::new(params.clone(), DirtyState::UpToDate), node);
+		requester.cancel(node, &[CancelArgs { params, latest: DirtyState::UpToDate, oldest: None }]);
+		let stream = requester.request(node, &[Request::new(params.clone(), DirtyState::UpToDate)])[0];
 		self.gathering.insert(params.clone(), Gathering::new(stream));
 	}
 

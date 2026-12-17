@@ -8,11 +8,12 @@ use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData};
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
-	simple::{self, api::{FulfillerAPI, SimpleFulfillerAPI}, diff::BileRegisterDiff},
-	streaming::api::{Requester, RequesterAPI, SimpleRequesterAPI, StreamId},
+	simple::{self, api::{CancelArgs, DirtyDataArgs, FulfillerAPI, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}},
+	streaming::api::{DirtyDataArgs as StreamDirtyDataArgs, FinishArgs, PushArgs, Requester, RequesterAPI, SimpleRequesterAPI},
 };
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileBvh, RegisterTileClass, TileKey, TileSceneQuery};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use voxel_data::grid::{Grid, GridId};
 use voxel_sources::{Gathered, StreamGatherer, VoxelData, VoxelRegion, VoxelRequest, edit::VoxelEdit};
 use voxel_trees::grid_tree::{GridTree64, U16Cell};
@@ -103,42 +104,64 @@ impl OccupancyTileNode {
 }
 
 impl SimpleFulfillerAPI<OccupancyTile> for OccupancyTileNode {
-	fn cost(&self, _request: &Request<OccupancyTile>) -> Option<f32> { Some(1.0) }
-
-	fn request(&mut self, request: Request<OccupancyTile>) {
-		self.events.push(OccupancyNodeEvent::Request(request.params));
+	fn cost(&self, requests: &[Request<OccupancyTile>]) -> SmallVec<[Option<f32>; 4]> {
+		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn cancel(&mut self, params: &OccupancyParams, latest: DirtyState, oldest: Option<u64>) {
-		if latest != DirtyState::UpToDate || oldest.is_some() { return; }
-		self.events.push(OccupancyNodeEvent::Cancel(*params));
+	fn request(&mut self, requests: &mut [Option<Request<OccupancyTile>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			self.events.push(OccupancyNodeEvent::Request(request.params));
+		}
+	}
+
+	fn cancel(&mut self, cancels: &[CancelArgs<'_, OccupancyTile>]) {
+		for cancel in cancels {
+			if cancel.latest != DirtyState::UpToDate || cancel.oldest.is_some() { continue; }
+			self.events.push(OccupancyNodeEvent::Cancel(*cancel.params));
+		}
 	}
 }
 
 impl simple::diff::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
-	fn diff_cost(&self, _request: &Request<OccupancyTile>, _edits: &[VoxelEdit]) -> Option<f32> {
-		Some(0.5)
+	fn diff_cost(&self, requests: &[DiffCostArgs<'_, OccupancyTile>]) -> SmallVec<[Option<f32>; 4]> {
+		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
-	fn apply(&mut self, tile: &OccupancyParams, output: &mut Option<OccupancyTileData>, edits: Vec<VoxelEdit>) -> bool {
-		for edit in &edits {
-			edit.edit().apply_to_occupancy(tile.1.region, &mut output.get_or_insert_default().tree);
+	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, OccupancyTile>>]) -> SmallVec<[bool; 4]> {
+		let mut out = SmallVec::with_capacity(requests.len());
+		for req in requests {
+			let Some(DiffApplyArgs { params: tile, data: output, diffs: edits }) = req.take() else {
+				out.push(false);
+				continue;
+			};
+			for edit in &edits {
+				edit.edit().apply_to_occupancy(tile.1.region, &mut output.get_or_insert_default().tree);
+			}
+			out.push(true);
 		}
-		true
+		out
 	}
 }
 
 impl SimpleRequesterAPI<VoxelData> for OccupancyTileNode {
-	fn push(&mut self, stream_id: StreamId, params: &VoxelRequest, dirty_state: DirtyState, data: VoxelRegion) {
-		self.voxels.push_data(stream_id, params, dirty_state, data);
+	fn push(&mut self, pushes: &mut [Option<PushArgs<'_, VoxelData>>]) {
+		for push in pushes {
+			let Some(PushArgs { stream_id, params, dirty_state, data }) = push.take() else { continue };
+			self.voxels.push_data(stream_id, params, dirty_state, data);
+		}
 	}
 
-	fn finish(&mut self, stream_id: StreamId, params: &VoxelRequest) {
-		self.voxels.finish_data(stream_id, params);
+	fn finish(&mut self, finishes: &[FinishArgs<'_, VoxelData>]) {
+		for finish in finishes {
+			self.voxels.finish_data(finish.stream_id, finish.params);
+		}
 	}
 
-	fn dirty_data(&mut self, params: &VoxelRequest, _last_clean_tick: u64, edit: Option<&VoxelEdit>) {
-		self.voxels.dirty_data(params, edit);
+	fn dirty_data(&mut self, dirtied: &[StreamDirtyDataArgs<'_, VoxelData>]) {
+		for dirty in dirtied {
+			self.voxels.dirty_data(dirty.params, dirty.diff);
+		}
 	}
 }
 
@@ -215,7 +238,12 @@ fn update_occupancy_tiles(
 		};
 		state.build = None;
 		state.passed = true;
-		passer.pass_data(entity, &tile, DirtyState::UpToDate, output);
+		passer.pass_data(&mut [Some(StoragePassDataArgs {
+			fulfiller: entity,
+			params: &tile,
+			dirty_state: DirtyState::UpToDate,
+			data: output,
+		})]);
 	}
 }
 
@@ -227,7 +255,7 @@ fn dirty_occupancy_tiles(
 	if node.dirtied.is_empty() { return; }
 	let tick = dirtier.current_tick();
 	for (tile, edit) in std::mem::take(&mut node.dirtied) {
-		dirtier.mark_dirty(&tile, tick, edit.as_ref());
+		dirtier.mark_dirty(&[DirtyDataArgs { params: &tile, last_clean_tick: tick, diff: edit.as_ref() }]);
 	}
 }
 

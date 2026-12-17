@@ -3,23 +3,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use bevy::prelude::*;
+use bile_data::streaming::api::StreamId;
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DirtyState, Request,
 	cancel_range::in_cancel_range,
 	simple::{
 		self,
-		api::SimpleFulfillerAPI,
+		api::{CancelArgs as SimpleCancelArgs, SimpleFulfillerAPI, StoragePassDataArgs},
 		ownership::{
-			api::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI},
+			api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
 			storage::BileRegisterOwnershipFulfiller,
 		},
 	},
-	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
+	streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use voxel_data::{
 	compressed_voxels::CompressedVoxels,
 	grid::GridId,
@@ -401,170 +403,195 @@ impl<T: VoxMaterialVoxel> VoxFileSourceInner<T> {
 }
 
 impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<T> {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
-		let params = request.params;
-		let Some(binding) = self.inner.binding(params.grid) else {
-			self.immediate_finishes.push((stream_id, params));
-			return;
-		};
-		let cancellation = CancellationToken::new();
-		self.streams.insert(stream_id, VoxStream {
-			request: params,
-			allowed_tick: request.allowed_tick,
-			cancellation: cancellation.clone(),
-			dirty_state: DirtyState::UpToDate,
-			finished: false,
-		});
-		self.by_params.entry(params).or_default().insert(stream_id);
-		self.requests.entry(params.grid).or_default().insert(params);
+	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+		for req in requests {
+			let stream_id = req.stream_id;
+			let request = &req.request;
+			let params = request.params;
+			let Some(binding) = self.inner.binding(params.grid) else {
+				self.immediate_finishes.push((stream_id, params));
+				continue;
+			};
+			let cancellation = CancellationToken::new();
+			self.streams.insert(stream_id, VoxStream {
+				request: params,
+				allowed_tick: request.allowed_tick,
+				cancellation: cancellation.clone(),
+				dirty_state: DirtyState::UpToDate,
+				finished: false,
+			});
+			self.by_params.entry(params).or_default().insert(stream_id);
+			self.requests.entry(params.grid).or_default().insert(params);
 
-		let guard = VoxFinishGuard { stream_id, sender: self.sender.clone() };
-		if let Some(file) = binding.file.get() {
-			let Some(available) = file.available_area.map(|area| chunk_aligned(area.translated(binding.binding.offset))) else { return };
-			if !available.intersects(params.area) { return; }
-		}
-		let given: FxHashSet<IVec3> = self.given_chunks.get(&params.grid)
-			.into_iter()
-			.flatten()
-			.copied()
-			.filter(|&chunk| params.area.intersects(chunk_region(chunk)))
-			.collect();
-		AsyncPriorityTaskPool::get().spawn(1.0, async move {
-			let _guard = guard;
-			let _span = bevy::log::info_span!("VoxSource build").entered();
-			let file = VoxFileSourceInner::<T>::get_or_load_file(&binding.file, &binding.binding.path);
-			let offset = binding.binding.offset;
-			let chunk_span = IVec3::splat(CHUNK_SIZE as i32 - 1);
-			let mut target_chunks = FxHashSet::default();
-			for &source_chunk in file.chunks.keys() {
-				let translated_min = chunk_origin(source_chunk) + offset;
-				let translated_max = translated_min + chunk_span;
-				let overlap_min = translated_min.max(params.area.min());
-				let overlap_max = translated_max.min(params.area.max());
-				if !overlap_min.cmple(overlap_max).all() { continue; }
-				let g_min = chunk_of(overlap_min);
-				let g_max = chunk_of(overlap_max);
-				for z in g_min.z..=g_max.z {
-					for y in g_min.y..=g_max.y {
-						for x in g_min.x..=g_max.x {
-							let chunk = IVec3::new(x, y, z);
-							if !given.contains(&chunk) {
-								target_chunks.insert(chunk);
+			let guard = VoxFinishGuard { stream_id, sender: self.sender.clone() };
+			if let Some(file) = binding.file.get() {
+				let Some(available) = file.available_area.map(|area| chunk_aligned(area.translated(binding.binding.offset))) else { continue };
+				if !available.intersects(params.area) { continue; }
+			}
+			let given: FxHashSet<IVec3> = self.given_chunks.get(&params.grid)
+				.into_iter()
+				.flatten()
+				.copied()
+				.filter(|&chunk| params.area.intersects(chunk_region(chunk)))
+				.collect();
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _guard = guard;
+				let _span = bevy::log::info_span!("VoxSource build").entered();
+				let file = VoxFileSourceInner::<T>::get_or_load_file(&binding.file, &binding.binding.path);
+				let offset = binding.binding.offset;
+				let chunk_span = IVec3::splat(CHUNK_SIZE as i32 - 1);
+				let mut target_chunks = FxHashSet::default();
+				for &source_chunk in file.chunks.keys() {
+					let translated_min = chunk_origin(source_chunk) + offset;
+					let translated_max = translated_min + chunk_span;
+					let overlap_min = translated_min.max(params.area.min());
+					let overlap_max = translated_max.min(params.area.max());
+					if !overlap_min.cmple(overlap_max).all() { continue; }
+					let g_min = chunk_of(overlap_min);
+					let g_max = chunk_of(overlap_max);
+					for z in g_min.z..=g_max.z {
+						for y in g_min.y..=g_max.y {
+							for x in g_min.x..=g_max.x {
+								let chunk = IVec3::new(x, y, z);
+								if !given.contains(&chunk) {
+									target_chunks.insert(chunk);
+								}
 							}
 						}
 					}
 				}
-			}
-			for chunk in target_chunks {
-				if cancellation.is_cancelled() { break; }
-				if let Some(voxels) = VoxFileSourceInner::<T>::translated_chunk(file, offset, chunk) {
-					let _ = _guard.sender.send(VoxMessage::Voxels(
-						stream_id,
-						VoxelRegionResult { area: chunk_region(chunk), lod: 0, voxels },
-					));
+				for chunk in target_chunks {
+					if cancellation.is_cancelled() { break; }
+					if let Some(voxels) = VoxFileSourceInner::<T>::translated_chunk(file, offset, chunk) {
+						let _ = _guard.sender.send(VoxMessage::Voxels(
+							stream_id,
+							VoxelRegionResult { area: chunk_region(chunk), lod: 0, voxels },
+						));
+					}
 				}
-			}
-		});
+			});
+		}
 	}
 
-	fn cancel(&mut self, params: &VoxelRequest, latest: DirtyState, oldest: Option<u64>) {
-		let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
-			.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
-			.copied()
-			.collect();
-		for stream in cancelled {
-			self.remove_stream(stream);
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, VoxelData>]) {
+		for &StreamCancelArgs { params, latest, oldest } in cancels {
+			let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
+				.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+				.copied()
+				.collect();
+			for stream in cancelled {
+				self.remove_stream(stream);
+			}
 		}
 	}
 }
 
 impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
-	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
-		let (grid, chunk) = request.params;
-		(self.inner.bindings.read().unwrap().contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
+	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+		let bindings = self.inner.bindings.read().unwrap();
+		requests.iter().map(|request| {
+			let (grid, chunk) = request.params;
+			(bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
+		}).collect()
 	}
 
-	fn request(&mut self, request: Request<ChunkData>) {
-		let (grid, chunk) = request.params;
-		let Some(binding) = self.inner.binding(grid) else {
-			self.immediate_chunk_passes.push(((grid, chunk), None));
-			return;
-		};
-		if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
-			in_flight.allowed_ticks.push(request.allowed_tick);
-			return;
-		}
-		let id = self.next_chunk_request_id;
-		self.next_chunk_request_id += 1;
-		let cancellation = CancellationToken::new();
-		let sender = self.sender.clone();
-		self.chunk_requests.insert((grid, chunk), VoxChunkRequest {
-			id,
-			allowed_ticks: vec![request.allowed_tick],
-			cancellation: cancellation.clone(),
-		});
-		AsyncPriorityTaskPool::get().spawn(1.0, async move {
-			let _span = bevy::log::info_span!("VoxSource chunk build").entered();
-			if cancellation.is_cancelled() { return; }
-			let file = VoxFileSourceInner::<T>::get_or_load_file(&binding.file, &binding.binding.path);
-			let voxels = VoxFileSourceInner::<T>::translated_chunk(file, binding.binding.offset, chunk).map(Arc::new);
-			if !cancellation.is_cancelled() {
-				let _ = sender.send(VoxMessage::Chunk((grid, chunk), id, voxels));
+	fn request(&mut self, requests: &mut [Option<Request<ChunkData>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			let (grid, chunk) = request.params;
+			let Some(binding) = self.inner.binding(grid) else {
+				self.immediate_chunk_passes.push(((grid, chunk), None));
+				continue;
+			};
+			if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
+				in_flight.allowed_ticks.push(request.allowed_tick);
+				continue;
 			}
-		});
+			let id = self.next_chunk_request_id;
+			self.next_chunk_request_id += 1;
+			let cancellation = CancellationToken::new();
+			let sender = self.sender.clone();
+			self.chunk_requests.insert((grid, chunk), VoxChunkRequest {
+				id,
+				allowed_ticks: vec![request.allowed_tick],
+				cancellation: cancellation.clone(),
+			});
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _span = bevy::log::info_span!("VoxSource chunk build").entered();
+				if cancellation.is_cancelled() { return; }
+				let file = VoxFileSourceInner::<T>::get_or_load_file(&binding.file, &binding.binding.path);
+				let voxels = VoxFileSourceInner::<T>::translated_chunk(file, binding.binding.offset, chunk).map(Arc::new);
+				if !cancellation.is_cancelled() {
+					let _ = sender.send(VoxMessage::Chunk((grid, chunk), id, voxels));
+				}
+			});
+		}
 	}
 
-	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {
-		if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
-			self.immediate_chunk_passes.retain(|(pending, _)| pending != params);
-		}
-		if let Some(in_flight) = self.chunk_requests.get_mut(params) {
-			in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
-			if in_flight.allowed_ticks.is_empty() {
-				in_flight.cancellation.cancel();
-				self.chunk_requests.remove(params);
+	fn cancel(&mut self, cancels: &[SimpleCancelArgs<'_, ChunkData>]) {
+		for &SimpleCancelArgs { params, latest, oldest } in cancels {
+			if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
+				self.immediate_chunk_passes.retain(|(pending, _)| pending != params);
+			}
+			if let Some(in_flight) = self.chunk_requests.get_mut(params) {
+				in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if in_flight.allowed_ticks.is_empty() {
+					in_flight.cancellation.cancel();
+					self.chunk_requests.remove(params);
+				}
 			}
 		}
 	}
 }
 
 impl<T: VoxMaterialVoxel> OwnershipFulfillerAPI<ChunkData> for VoxFileSource<T> {
-	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		if self.given_chunks.entry(grid).or_default().insert(chunk) {
-			self.pending_mass_transfers.insert((grid, chunk));
-			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
+		let tick = chunk_ownership_tick(ownership_params);
+		for &&(grid, chunk) in params {
+			if self.given_chunks.entry(grid).or_default().insert(chunk) {
+				self.pending_mass_transfers.insert((grid, chunk));
+				self.mark_in_flight_dirty(grid, chunk_region(chunk), tick);
+			}
 		}
 	}
 
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut [Option<GainOwnershipArgs<ChunkData>>]) {}
 }
 
 impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<NodeBoundsParts> for VoxFileSource<T> {
-	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
-		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+		for req in requests {
+			self.pending_bounds.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
-		let cancelled: Vec<_> = self.bounds_streams.iter()
-			.filter(|(_, (stream_id, allowed_tick, _))| *stream_id == *id && in_cancel_range(*allowed_tick, latest, oldest))
-			.map(|(&stream, _)| stream)
-			.collect();
-		for stream in cancelled {
-			if let Some((_, _, cancellation)) = self.bounds_streams.remove(&stream) {
-				cancellation.cancel();
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, NodeBoundsParts>]) {
+		for &StreamCancelArgs { params: id, latest, oldest } in cancels {
+			self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+			let cancelled: Vec<_> = self.bounds_streams.iter()
+				.filter(|(_, (stream_id, allowed_tick, _))| *stream_id == *id && in_cancel_range(*allowed_tick, latest, oldest))
+				.map(|(&stream, _)| stream)
+				.collect();
+			for stream in cancelled {
+				if let Some((_, _, cancellation)) = self.bounds_streams.remove(&stream) {
+					cancellation.cancel();
+				}
 			}
 		}
 	}
 }
 
 impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<GridMassParts> for VoxFileSource<T> {
-	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
-		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<GridMassParts>]) {
+		for req in requests {
+			self.pending_mass.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, GridMassParts>]) {
+		for &StreamCancelArgs { params: grid, latest, oldest } in cancels {
+			self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+		}
 	}
 }
 
@@ -597,7 +624,8 @@ fn dirty_vox_source<T: VoxMaterialVoxel>(
 	let mass_tick = mass.current_tick();
 	for (grid, removed) in std::mem::take(&mut node.pending_mass_removals) {
 		if !node.inner.bindings.read().unwrap().contains_key(&grid) { continue; }
-		mass.mark_dirty(&grid, mass_tick, Some(&MassDelta { removed, ..default() }));
+		let delta = MassDelta { removed, ..default() };
+		mass.mark_dirty(&[StreamDirtyDataArgs { params: &grid, last_clean_tick: mass_tick, diff: Some(&delta) }]);
 	}
 }
 
@@ -629,14 +657,14 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 	let node = &mut *node;
 	for (stream_id, node_id, allowed_tick) in std::mem::take(&mut node.pending_bounds) {
 		let Some(binding) = scene_nodes.entity(node_id).and_then(|grid| node.inner.binding(grid)) else {
-			bounds.finish(entity, stream_id, &node_id);
+			bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
 			continue;
 		};
 		if let Some(file) = binding.file.get() {
 			if let Some(region) = file.available_area.map(|area| chunk_aligned(area.translated(binding.binding.offset))) {
-				bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, region);
+				bounds.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &node_id, dirty_state: DirtyState::UpToDate, data: region })]);
 			}
-			bounds.finish(entity, stream_id, &node_id);
+			bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
 		} else {
 			let cancellation = CancellationToken::new();
 			let sender = node.sender.clone();
@@ -656,42 +684,42 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 			if let Some(&given_away) = node.given_away_mass.get(&grid) {
 				part.properties = part.properties.replaced([(given_away, MassProperties::ZERO)]);
 			}
-			mass.push(entity, stream_id, &grid, DirtyState::UpToDate, part);
+			mass.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &grid, dirty_state: DirtyState::UpToDate, data: part })]);
 		}
-		mass.finish(entity, stream_id, &grid);
+		mass.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &grid }]);
 	}
 	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
-		voxels.finish(entity, stream_id, &params);
+		voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &params }]);
 	}
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		finish_vox_chunk_transfer(node, &readers, params.0, params.1, &data);
-		chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+		chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state: DirtyState::UpToDate, data })]);
 	}
 	let messages: Vec<_> = node.receiver.try_iter().collect();
 	for message in messages {
 		match message {
 			VoxMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxels.push(entity, stream_id, &stream.request, stream.dirty_state, Arc::new(result));
+				voxels.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &stream.request, dirty_state: stream.dirty_state, data: Arc::new(result) })]);
 			}
 			VoxMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxels.finish(entity, stream_id, &stream.request);
+				voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &stream.request }]);
 			}
 			VoxMessage::Chunk(params, id, data) => {
 				if node.chunk_requests.get(&params).is_some_and(|state| state.id == id) {
 					node.chunk_requests.remove(&params);
 					finish_vox_chunk_transfer(node, &readers, params.0, params.1, &data);
-					chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+					chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state: DirtyState::UpToDate, data })]);
 				}
 			}
 			VoxMessage::Bounds(stream_id, node_id, region) => {
 				if node.bounds_streams.remove(&stream_id).is_some() {
 					if let Some(region) = region {
-						bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, region);
+						bounds.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &node_id, dirty_state: DirtyState::UpToDate, data: region })]);
 					}
-					bounds.finish(entity, stream_id, &node_id);
+					bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
 				}
 			}
 		}

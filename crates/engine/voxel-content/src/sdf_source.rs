@@ -2,23 +2,21 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, Request,
-	cancel_range::in_cancel_range,
-	simple::{
+	BileDataSchedule, BileDataSystemSet, DirtyState, Request, cancel_range::in_cancel_range, simple::{
 		self,
-		api::SimpleFulfillerAPI,
+		api::{CancelArgs as SimpleCancelArgs, SimpleFulfillerAPI, StoragePassDataArgs},
 		ownership::{
-			api::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI},
+			api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
 			storage::BileRegisterOwnershipFulfiller,
 		},
-	},
-	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
+	}, streaming::{api::{CancelArgs as StreamCancelArgs, StreamId, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
 use voxel_sources::{ChunkData, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
@@ -249,133 +247,153 @@ fn build_sdf_region(
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
-		let params = request.params;
-		let Some(binding) = self.binding(params.grid) else {
-			self.immediate_finishes.push((stream_id, params));
-			return;
-		};
-
-		let cancellation = CancellationToken::new();
-		self.streams.insert(stream_id, SdfStream {
-			request: params,
-			allowed_tick: request.allowed_tick,
-			cancellation: cancellation.clone(),
-			dirty_state: DirtyState::UpToDate,
-			finished: false,
-		});
-		self.by_params.entry(params).or_default().insert(stream_id);
-		self.requests.entry(params.grid).or_default().insert(params);
-
-		let guard = FinishGuard { stream_id, sender: self.sender.clone() };
-		let Some(active_region) = Self::active_region(&binding, params.area) else { return; };
-		let negative_areas: Vec<NonZeroRegion> = self.given_chunks.get(&params.grid)
-			.into_iter()
-			.flatten()
-			.copied()
-			.map(chunk_region)
-			.filter(|area| area.intersects(active_region))
-			.collect();
-		if negative_areas.iter().any(|neg| neg.contains_region(active_region)) {
-			return;
-		}
-		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
-
-		AsyncPriorityTaskPool::get().spawn(1.0, async move {
-			let _guard = guard;
-			let _span = bevy::log::info_span!("SdfSource build").entered();
-			let voxel = match voxel_type {
-				Some(id) if binding.sdf.voxel().type_id() == id => binding.sdf.voxel(),
-				Some(id) if binding.sdf.lod_voxel().type_id() == id => binding.sdf.lod_voxel(),
-				_ if lod == 0 => binding.sdf.voxel(),
-				_ => binding.sdf.lod_voxel(),
+	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+		for req in requests {
+			let stream_id = req.stream_id;
+			let request = &req.request;
+			let params = request.params;
+			let Some(binding) = self.binding(params.grid) else {
+				self.immediate_finishes.push((stream_id, params));
+				continue;
 			};
-			if let Some(voxels) = build_sdf_region(&binding, region, active_region, lod, voxel, &negative_areas, &cancellation)
-				&& !cancellation.is_cancelled()
-			{
-				let _ = _guard.sender.send(SdfMessage::Voxels(stream_id, VoxelRegionResult { area: region, lod, voxels }));
+
+			let cancellation = CancellationToken::new();
+			self.streams.insert(stream_id, SdfStream {
+				request: params,
+				allowed_tick: request.allowed_tick,
+				cancellation: cancellation.clone(),
+				dirty_state: DirtyState::UpToDate,
+				finished: false,
+			});
+			self.by_params.entry(params).or_default().insert(stream_id);
+			self.requests.entry(params.grid).or_default().insert(params);
+
+			let guard = FinishGuard { stream_id, sender: self.sender.clone() };
+			let Some(active_region) = Self::active_region(&binding, params.area) else { continue; };
+			let negative_areas: Vec<NonZeroRegion> = self.given_chunks.get(&params.grid)
+				.into_iter()
+				.flatten()
+				.copied()
+				.map(chunk_region)
+				.filter(|area| area.intersects(active_region))
+				.collect();
+			if negative_areas.iter().any(|neg| neg.contains_region(active_region)) {
+				continue;
 			}
-		});
+			let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
+
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _guard = guard;
+				let _span = bevy::log::info_span!("SdfSource build").entered();
+				let voxel = match voxel_type {
+					Some(id) if binding.sdf.voxel().type_id() == id => binding.sdf.voxel(),
+					Some(id) if binding.sdf.lod_voxel().type_id() == id => binding.sdf.lod_voxel(),
+					_ if lod == 0 => binding.sdf.voxel(),
+					_ => binding.sdf.lod_voxel(),
+				};
+				if let Some(voxels) = build_sdf_region(&binding, region, active_region, lod, voxel, &negative_areas, &cancellation)
+					&& !cancellation.is_cancelled()
+				{
+					let _ = _guard.sender.send(SdfMessage::Voxels(stream_id, VoxelRegionResult { area: region, lod, voxels }));
+				}
+			});
+		}
 	}
 
-	fn cancel(&mut self, params: &VoxelRequest, latest: DirtyState, oldest: Option<u64>) {
-		let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
-			.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
-			.copied()
-			.collect();
-		for stream in cancelled {
-			self.remove_stream(stream);
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, VoxelData>]) {
+		for &StreamCancelArgs { params, latest, oldest } in cancels {
+			let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
+				.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+				.copied()
+				.collect();
+			for stream in cancelled {
+				self.remove_stream(stream);
+			}
 		}
 	}
 }
 
 impl SimpleFulfillerAPI<ChunkData> for SdfSource {
-	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
-		let (grid, chunk) = request.params;
-		(self.bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
+	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|request| {
+			let (grid, chunk) = request.params;
+			(self.bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
+		}).collect()
 	}
 
-	fn request(&mut self, request: Request<ChunkData>) {
-		let (grid, chunk) = request.params;
-		let chunk_area = chunk_region(chunk);
-		let Some(binding) = self.binding(grid).filter(|binding| Self::active_region(binding, chunk_area).is_some()) else {
-			self.immediate_chunk_passes.push(((grid, chunk), None));
-			return;
-		};
-		if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
-			in_flight.allowed_ticks.push(request.allowed_tick);
-			return;
-		}
-		let id = self.next_chunk_request_id;
-		self.next_chunk_request_id += 1;
-		let cancellation = CancellationToken::new();
-		let sender = self.sender.clone();
-		self.chunk_requests.insert((grid, chunk), SdfChunkRequest {
-			id,
-			allowed_ticks: vec![request.allowed_tick],
-			cancellation: cancellation.clone(),
-		});
-		AsyncPriorityTaskPool::get().spawn(1.0, async move {
-			let _span = bevy::log::info_span!("SdfSource chunk build").entered();
-			if cancellation.is_cancelled() { return; }
-			let voxels = build_sdf_region(&binding, chunk_area, chunk_area, 0, binding.sdf.voxel(), &[], &cancellation).map(Arc::new);
-			if !cancellation.is_cancelled() {
-				let _ = sender.send(SdfMessage::Chunk((grid, chunk), id, voxels));
+	fn request(&mut self, requests: &mut [Option<Request<ChunkData>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			let (grid, chunk) = request.params;
+			let chunk_area = chunk_region(chunk);
+			let Some(binding) = self.binding(grid).filter(|binding| Self::active_region(binding, chunk_area).is_some()) else {
+				self.immediate_chunk_passes.push(((grid, chunk), None));
+				continue;
+			};
+			if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
+				in_flight.allowed_ticks.push(request.allowed_tick);
+				continue;
 			}
-		});
+			let id = self.next_chunk_request_id;
+			self.next_chunk_request_id += 1;
+			let cancellation = CancellationToken::new();
+			let sender = self.sender.clone();
+			self.chunk_requests.insert((grid, chunk), SdfChunkRequest {
+				id,
+				allowed_ticks: vec![request.allowed_tick],
+				cancellation: cancellation.clone(),
+			});
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _span = bevy::log::info_span!("SdfSource chunk build").entered();
+				if cancellation.is_cancelled() { return; }
+				let voxels = build_sdf_region(&binding, chunk_area, chunk_area, 0, binding.sdf.voxel(), &[], &cancellation).map(Arc::new);
+				if !cancellation.is_cancelled() {
+					let _ = sender.send(SdfMessage::Chunk((grid, chunk), id, voxels));
+				}
+			});
+		}
 	}
 
-	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {
-		if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
-			self.immediate_chunk_passes.retain(|(pending, _)| pending != params);
-		}
-		if let Some(in_flight) = self.chunk_requests.get_mut(params) {
-			in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
-			if in_flight.allowed_ticks.is_empty() {
-				in_flight.cancellation.cancel();
-				self.chunk_requests.remove(params);
+	fn cancel(&mut self, cancels: &[SimpleCancelArgs<'_, ChunkData>]) {
+		for &SimpleCancelArgs { params, latest, oldest } in cancels {
+			if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
+				self.immediate_chunk_passes.retain(|(pending, _)| pending != params);
+			}
+			if let Some(in_flight) = self.chunk_requests.get_mut(params) {
+				in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if in_flight.allowed_ticks.is_empty() {
+					in_flight.cancellation.cancel();
+					self.chunk_requests.remove(params);
+				}
 			}
 		}
 	}
 }
 
 impl OwnershipFulfillerAPI<ChunkData> for SdfSource {
-	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		if self.given_chunks.entry(grid).or_default().insert(chunk) {
-			self.mark_in_flight_dirty(grid, chunk_region(chunk), chunk_ownership_tick(ownership_params));
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
+		let tick = chunk_ownership_tick(ownership_params);
+		for &&(grid, chunk) in params {
+			if self.given_chunks.entry(grid).or_default().insert(chunk) {
+				self.mark_in_flight_dirty(grid, chunk_region(chunk), tick);
+			}
 		}
 	}
 
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut [Option<GainOwnershipArgs<ChunkData>>]) {}
 }
 
 impl gather::ProducingNodeAPI<NodeBoundsParts> for SdfSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
-		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+		for req in requests {
+			self.pending_bounds.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, NodeBoundsParts>]) {
+		for &StreamCancelArgs { params: id, latest, oldest } in cancels {
+			self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+		}
 	}
 }
 
@@ -409,31 +427,31 @@ fn pass_sdf_data(
 			&& bounds_min.cmplt(bounds_max).all()
 			&& let Some(region) = NonZeroRegion::from_min_end(bounds_min.floor().as_ivec3(), bounds_max.ceil().as_ivec3())
 		{
-			bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, chunk_aligned(region));
+			bounds.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &node_id, dirty_state: DirtyState::UpToDate, data: chunk_aligned(region) })]);
 		}
-		bounds.finish(entity, stream_id, &node_id);
+		bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
 	}
 	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
-		voxels.finish(entity, stream_id, &params);
+		voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &params }]);
 	}
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
-		chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+		chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state: DirtyState::UpToDate, data })]);
 	}
 	for message in node.receiver.try_iter() {
 		match message {
 			SdfMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxels.push(entity, stream_id, &stream.request, stream.dirty_state, Arc::new(result));
+				voxels.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &stream.request, dirty_state: stream.dirty_state, data: Arc::new(result) })]);
 			}
 			SdfMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxels.finish(entity, stream_id, &stream.request);
+				voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &stream.request }]);
 			}
 			SdfMessage::Chunk(params, id, data) => {
 				if node.chunk_requests.get(&params).is_some_and(|state| state.id == id) {
 					node.chunk_requests.remove(&params);
-					chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+					chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state: DirtyState::UpToDate, data })]);
 				}
 			}
 		}

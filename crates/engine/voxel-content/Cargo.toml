@@ -8,6 +8,7 @@ bevy = { workspace = true }
 bevy-trait-query = { workspace = true }
 crossbeam-channel = { workspace = true }
 rustc-hash = { workspace = true }
+smallvec = { workspace = true }
 bytemuck = { workspace = true }
 dot_vox = "5.2.0"
 bile-math = { workspace = true }

@@ -2,20 +2,18 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, Request,
-	cancel_range::in_cancel_range,
-	simple::{
+	DirtyState, Request, cancel_range::in_cancel_range, simple::{
 		self,
-		api::SimpleFulfillerAPI,
-		ownership::api::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI},
-	},
-	streaming::{api::StreamId, gather},
+		api::{CancelArgs as SimpleCancelArgs, DirtyDataArgs as SimpleDirtyDataArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+		ownership::api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
+	}, streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamId, StreamRequestArgs}, gather::{self, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBounds, NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelTypeInfo, Voxels}};
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassReaders};
@@ -284,144 +282,170 @@ fn dispatch(request: ServingRequest) {
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for VoxelStoreSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
-		let params = request.params;
-		self.by_params.entry(params).or_default().insert(stream_id);
-		self.requests.entry(params.grid).or_default().insert(params);
+	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+		for req in requests {
+			let stream_id = req.stream_id;
+			let request = &req.request;
+			let params = request.params;
+			self.by_params.entry(params).or_default().insert(stream_id);
+			self.requests.entry(params.grid).or_default().insert(params);
 
-		let mut chunks = Vec::new();
-		let mut waits_for_acquisition = false;
-		if let Some(store) = self.grids.get(&params.grid) {
-			store.for_each_chunk_in(params.area, |chunk| {
-				match store.ownership(chunk) {
-					ChunkOwnership::Unowned => {}
-					ChunkOwnership::Owned => chunks.push((chunk, store.get_chunk(chunk))),
-					ChunkOwnership::Acquiring => {
-						waits_for_acquisition = true;
-						chunks.push((chunk, None));
+			let mut chunks = Vec::new();
+			let mut waits_for_acquisition = false;
+			if let Some(store) = self.grids.get(&params.grid) {
+				store.for_each_chunk_in(params.area, |chunk| {
+					match store.ownership(chunk) {
+						ChunkOwnership::Unowned => {}
+						ChunkOwnership::Owned => chunks.push((chunk, store.get_chunk(chunk))),
+						ChunkOwnership::Acquiring => {
+							waits_for_acquisition = true;
+							chunks.push((chunk, None));
+						}
 					}
-				}
-			});
-		}
+				});
+			}
 
-		if chunks.is_empty() {
+			if chunks.is_empty() {
+				self.streams.insert(stream_id, StoreStream {
+					request: params,
+					allowed_tick: request.allowed_tick,
+					cancellation: None,
+					dirty_state: DirtyState::UpToDate,
+					finished: false,
+				});
+				self.immediate_finishes.push((stream_id, params));
+				continue;
+			}
+
+			let cancellation = CancellationToken::new();
 			self.streams.insert(stream_id, StoreStream {
 				request: params,
 				allowed_tick: request.allowed_tick,
-				cancellation: None,
+				cancellation: Some(cancellation.clone()),
 				dirty_state: DirtyState::UpToDate,
 				finished: false,
 			});
-			self.immediate_finishes.push((stream_id, params));
-			return;
-		}
-
-		let cancellation = CancellationToken::new();
-		self.streams.insert(stream_id, StoreStream {
-			request: params,
-			allowed_tick: request.allowed_tick,
-			cancellation: Some(cancellation.clone()),
-			dirty_state: DirtyState::UpToDate,
-			finished: false,
-		});
-		let serving = ServingRequest { stream_id, sender: self.sender.clone(), cancellation, chunks };
-		if waits_for_acquisition {
-			self.grids.entry(params.grid).or_default().push_waiting_request(serving);
-		} else {
-			dispatch(serving);
+			let serving = ServingRequest { stream_id, sender: self.sender.clone(), cancellation, chunks };
+			if waits_for_acquisition {
+				self.grids.entry(params.grid).or_default().push_waiting_request(serving);
+			} else {
+				dispatch(serving);
+			}
 		}
 	}
 
-	fn cancel(&mut self, params: &VoxelRequest, latest: DirtyState, oldest: Option<u64>) {
-		let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
-			.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
-			.copied()
-			.collect();
-		for stream in cancelled {
-			self.remove_stream(stream);
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, VoxelData>]) {
+		for &StreamCancelArgs { params, latest, oldest } in cancels {
+			let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
+				.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+				.copied()
+				.collect();
+			for stream in cancelled {
+				self.remove_stream(stream);
+			}
 		}
 	}
 }
 
 impl SimpleFulfillerAPI<ChunkData> for VoxelStoreSource {
-	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
-		let (grid, chunk) = request.params;
-		(self.chunk_ownership(grid, chunk) != ChunkOwnership::Unowned).then_some(1.0)
+	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|request| {
+			let (grid, chunk) = request.params;
+			(self.chunk_ownership(grid, chunk) != ChunkOwnership::Unowned).then_some(1.0)
+		}).collect()
 	}
 
-	fn request(&mut self, request: Request<ChunkData>) {
-		let (grid, chunk) = request.params;
-		match self.chunk_ownership(grid, chunk) {
-			ChunkOwnership::Unowned => self.immediate_chunk_passes.push(((grid, chunk), DirtyState::UpToDate, None)),
-			ChunkOwnership::Acquiring => {
-				self.waiting_chunk_requests.entry((grid, chunk)).or_default().push(request.allowed_tick);
-			}
-			ChunkOwnership::Owned => {
-				let version = self.grids.get(&grid).and_then(|store| store.get_chunk(chunk));
-				if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
-					in_flight.allowed_ticks.push(request.allowed_tick);
-				} else {
-					self.dispatch_chunk(grid, chunk, version, vec![request.allowed_tick]);
+	fn request(&mut self, requests: &mut [Option<Request<ChunkData>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			let (grid, chunk) = request.params;
+			match self.chunk_ownership(grid, chunk) {
+				ChunkOwnership::Unowned => self.immediate_chunk_passes.push(((grid, chunk), DirtyState::UpToDate, None)),
+				ChunkOwnership::Acquiring => {
+					self.waiting_chunk_requests.entry((grid, chunk)).or_default().push(request.allowed_tick);
+				}
+				ChunkOwnership::Owned => {
+					let version = self.grids.get(&grid).and_then(|store| store.get_chunk(chunk));
+					if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
+						in_flight.allowed_ticks.push(request.allowed_tick);
+					} else {
+						self.dispatch_chunk(grid, chunk, version, vec![request.allowed_tick]);
+					}
 				}
 			}
 		}
 	}
 
-	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {
-		if let Some(waiting) = self.waiting_chunk_requests.get_mut(params) {
-			waiting.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
-			if waiting.is_empty() { self.waiting_chunk_requests.remove(params); }
-		}
-		if let Some(in_flight) = self.chunk_requests.get_mut(params) {
-			in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
-			if in_flight.allowed_ticks.is_empty() {
-				in_flight.cancellation.cancel();
-				self.chunk_requests.remove(params);
+	fn cancel(&mut self, cancels: &[SimpleCancelArgs<'_, ChunkData>]) {
+		for &SimpleCancelArgs { params, latest, oldest } in cancels {
+			if let Some(waiting) = self.waiting_chunk_requests.get_mut(params) {
+				waiting.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if waiting.is_empty() { self.waiting_chunk_requests.remove(params); }
+			}
+			if let Some(in_flight) = self.chunk_requests.get_mut(params) {
+				in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if in_flight.allowed_ticks.is_empty() {
+					in_flight.cancellation.cancel();
+					self.chunk_requests.remove(params);
+				}
 			}
 		}
 	}
 }
 
 impl OwnershipFulfillerAPI<ChunkData> for VoxelStoreSource {
-	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		let Some(store) = self.grids.get_mut(&grid) else { return };
-		let Some(removed_mass) = store.lose_chunk(chunk, &self.mass_readers) else { return };
-		self.acquisitions.remove(&(grid, chunk));
-		self.change_mass(grid, MassDelta { removed: removed_mass, ..default() });
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
 		let tick = chunk_ownership_tick(ownership_params);
-		for request in self.requests_overlapping(grid, chunk_region(chunk)) {
-			for stream_id in self.by_params.get(&request).into_iter().flatten() {
-				if let Some(stream) = self.streams.get_mut(stream_id)
-					&& !stream.finished
-				{
-					stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
+		for &&(grid, chunk) in params {
+			let Some(store) = self.grids.get_mut(&grid) else { continue };
+			let Some(removed_mass) = store.lose_chunk(chunk, &self.mass_readers) else { continue };
+			self.acquisitions.remove(&(grid, chunk));
+			self.change_mass(grid, MassDelta { removed: removed_mass, ..default() });
+			for request in self.requests_overlapping(grid, chunk_region(chunk)) {
+				for stream_id in self.by_params.get(&request).into_iter().flatten() {
+					if let Some(stream) = self.streams.get_mut(stream_id)
+						&& !stream.finished
+					{
+						stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
+					}
 				}
 			}
 		}
 	}
 
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3), _dirty_state: DirtyState, data: Option<Option<Arc<Voxels>>>) {
-		self.complete_acquisition(grid, chunk, data.flatten().as_deref());
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, gains: &mut [Option<GainOwnershipArgs<ChunkData>>]) {
+		for gain in gains {
+			let Some(GainOwnershipArgs { params: (grid, chunk), data, .. }) = gain.take() else { continue };
+			self.complete_acquisition(grid, chunk, data.flatten().as_deref());
+		}
 	}
 }
 
 impl gather::ProducingNodeAPI<NodeBoundsParts> for VoxelStoreSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
-		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+		for req in requests {
+			self.pending_bounds.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, NodeBoundsParts>]) {
+		for &StreamCancelArgs { params: id, latest, oldest } in cancels {
+			self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+		}
 	}
 }
 
 impl gather::ProducingNodeAPI<GridMassParts> for VoxelStoreSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
-		self.pending_mass.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<GridMassParts>]) {
+		for req in requests {
+			self.pending_mass.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, GridMassParts>]) {
+		for &StreamCancelArgs { params: grid, latest, oldest } in cancels {
+			self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+		}
 	}
 }
 
@@ -438,7 +462,7 @@ pub(crate) fn dirty_store_edits(
 	let store = &mut *store;
 	let mass_tick = mass.current_tick();
 	for (grid, delta) in std::mem::take(&mut store.mass_deltas) {
-		mass.mark_dirty(&grid, mass_tick, Some(&delta));
+		mass.mark_dirty(&[StreamDirtyDataArgs { params: &grid, last_clean_tick: mass_tick, diff: Some(&delta) }]);
 	}
 
 	let tick = voxels.current_tick();
@@ -453,14 +477,15 @@ pub(crate) fn dirty_store_edits(
 					stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
 				}
 			}
-			voxels.mark_dirty(&request, tick, Some(&edit));
+			voxels.mark_dirty(&[StreamDirtyDataArgs { params: &request, last_clean_tick: tick, diff: Some(&edit) }]);
 		}
 		if let Some(grid_store) = store.grids.get(&grid) {
 			grid_store.for_each_chunk_in(region, |chunk| {
 				if let Some(in_flight) = store.chunk_requests.get_mut(&(grid, chunk)) {
 					in_flight.dirty_state = in_flight.dirty_state.min(DirtyState::Dirty { tick });
 				}
-				chunks.mark_dirty(&(grid, chunk), tick, Some(&edit));
+				let params = (grid, chunk);
+				chunks.mark_dirty(&[SimpleDirtyDataArgs { params: &params, last_clean_tick: tick, diff: Some(&edit) }]);
 			});
 		}
 		let bounds_grew = match store.reported_bounds.get_mut(&grid) {
@@ -475,7 +500,7 @@ pub(crate) fn dirty_store_edits(
 			}
 		};
 		if bounds_grew && let Some(node_id) = scene_nodes.id(grid) {
-			bounds.mark_dirty(&node_id, tick, Some(&region));
+			bounds.mark_dirty(&[StreamDirtyDataArgs { params: &node_id, last_clean_tick: tick, diff: Some(&region) }]);
 		}
 	}
 }
@@ -495,9 +520,9 @@ pub(crate) fn pass_store_data(
 			&& let Some(region) = store.grids.get(&grid).and_then(GridStore::available_area)
 		{
 			store.reported_bounds.insert(grid, region);
-			bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, region);
+			bounds.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &node_id, dirty_state: DirtyState::UpToDate, data: region })]);
 		}
-		bounds.finish(entity, stream_id, &node_id);
+		bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
 	}
 	for (stream_id, grid, _) in std::mem::take(&mut store.pending_mass) {
 		if store.grids.contains_key(&grid) {
@@ -505,34 +530,34 @@ pub(crate) fn pass_store_data(
 				properties: store.owned_mass.get(&grid).copied().unwrap_or(MassProperties::ZERO),
 				error: store.mass_errors.get(&grid).copied().unwrap_or(MassError::ZERO),
 			};
-			mass.push(entity, stream_id, &grid, DirtyState::UpToDate, part);
+			mass.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &grid, dirty_state: DirtyState::UpToDate, data: part })]);
 		}
-		mass.finish(entity, stream_id, &grid);
+		mass.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &grid }]);
 	}
 	for (stream_id, params) in std::mem::take(&mut store.immediate_finishes) {
 		let Some(stream) = store.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 		stream.finished = true;
-		voxels.finish(entity, stream_id, &params);
+		voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &params }]);
 	}
 	for (params, dirty_state, data) in std::mem::take(&mut store.immediate_chunk_passes) {
-		chunks.pass_data(entity, &params, dirty_state, data);
+		chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state, data })]);
 	}
 	for message in store.receiver.try_iter() {
 		match message {
 			StoreMessage::Voxels(stream_id, result) => {
 				let Some(stream) = store.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxels.push(entity, stream_id, &stream.request, stream.dirty_state, Arc::new(result));
+				voxels.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &stream.request, dirty_state: stream.dirty_state, data: Arc::new(result) })]);
 			}
 			StoreMessage::Finished(stream_id) => {
 				let Some(stream) = store.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxels.finish(entity, stream_id, &stream.request);
+				voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &stream.request }]);
 			}
 			StoreMessage::Chunk(params, id, data) => {
 				let Some(in_flight) = store.chunk_requests.get(&params).filter(|state| state.id == id) else { continue };
 				let dirty_state = in_flight.dirty_state;
 				store.chunk_requests.remove(&params);
-				chunks.pass_data(entity, &params, dirty_state, data);
+				chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state, data })]);
 			}
 		}
 	}

@@ -7,6 +7,7 @@ edition = "2024"
 bevy = { workspace = true }
 bevy-trait-query = { workspace = true }
 rustc-hash = { workspace = true }
+smallvec = { workspace = true }
 bile-data = { workspace = true }
 bile-components = { workspace = true }
 bile-tiles = { workspace = true }

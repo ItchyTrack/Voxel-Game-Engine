@@ -4,9 +4,8 @@ use bevy::log::warn;
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState, Request,
-	simple::api::{Requester, SimpleRequesterAPI},
+	simple::api::{CancelArgs, DirtyDataArgs, PassDataArgs, Requester, SimpleRequesterAPI},
 };
-use bile_math::NonZeroRegion;
 use bile_scene::{NodeBounds, NodeBoundsData, SceneNodeId, SceneNodeIndex};
 use lightyear::prelude::{EventSender, NetworkingMetadata, PeerId, RemoteEvent};
 
@@ -40,11 +39,13 @@ pub(super) struct ServerPresenceNode {
 }
 
 impl SimpleRequesterAPI<NodeBoundsData> for ServerPresenceNode {
-	fn pass_data(&mut self, id: &SceneNodeId, _dirty_state: DirtyState, data: &Option<NodeBounds>) {
-		self.ready.push((*id, *data));
+	fn pass_data(&mut self, passed: &[PassDataArgs<'_, NodeBoundsData>]) {
+		for pass in passed {
+			self.ready.push((*pass.params, *pass.data));
+		}
 	}
 
-	fn dirty_data(&mut self, _id: &SceneNodeId, _last_clean_tick: u64, _diff: Option<&NonZeroRegion>) {}
+	fn dirty_data(&mut self, _dirtied: &[DirtyDataArgs<'_, NodeBoundsData>]) {}
 }
 
 pub(super) enum IncomingPresenceMessage {
@@ -74,7 +75,7 @@ impl PendingPresenceLoads {
 		let first = owners.is_empty();
 		owners.insert(owner);
 		if first
-			&& let Some((bounds, _)) = requester.request(entity, &Request::new(request.node, DirtyState::UpToDate))
+			&& let Some((bounds, _)) = requester.request(entity, &[Request::new(request.node, DirtyState::UpToDate)])[0]
 		{
 			presence.ready.push((request.node, bounds));
 		}
@@ -94,7 +95,7 @@ impl PendingPresenceLoads {
 			owners.remove(&owner);
 			if owners.is_empty() {
 				self.owners_by_node.remove(&node);
-				requester.cancel(entity, &node, DirtyState::UpToDate, None);
+				requester.cancel(entity, &[CancelArgs { params: &node, latest: DirtyState::UpToDate, oldest: None }]);
 			}
 		}
 		true
@@ -121,7 +122,7 @@ impl PendingPresenceLoads {
 		(entity, _, requester): PresenceRequester,
 	) {
 		let Some(owners) = self.owners_by_node.remove(&node_id) else { return };
-		requester.cancel(entity, &node_id, DirtyState::UpToDate, None);
+		requester.cancel(entity, &[CancelArgs { params: &node_id, latest: DirtyState::UpToDate, oldest: None }]);
 		for owner in owners {
 			self.by_owner.remove(&owner);
 			if let Some(region) = bounds.map(|b| b.region()) {

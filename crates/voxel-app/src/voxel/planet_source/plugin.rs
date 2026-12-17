@@ -8,19 +8,20 @@ use bile_data::{
 	cancel_range::in_cancel_range,
 	simple::{
 		self,
-		api::SimpleFulfillerAPI,
+		api::{CancelArgs as SimpleCancelArgs, SimpleFulfillerAPI, StoragePassDataArgs},
 		ownership::{
-			api::{DynOwnershipFulfillerParams, OwnershipFulfillerAPI},
+			api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
 			storage::BileRegisterOwnershipFulfiller,
 		},
 	},
-	streaming::{api::StreamId, gather::{self, BileRegisterGather}},
+	streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamId, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::TileIndex;
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use tile_data::{VoxelRegionResult, chunk_region};
 use voxel_data::voxels::{VoxelType, Voxels};
 use voxel_data::grid::{Grid, GridId};
@@ -202,191 +203,217 @@ impl ProceduralPlanetSource {
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for ProceduralPlanetSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<VoxelData>) {
-		let params = request.params;
-		let Some(tile_index) = self.tile_index(params.grid) else {
-			self.immediate_finishes.push((stream_id, params));
-			return;
-		};
-		let Some(tile) = planet_tiles().get(tile_index) else {
-			self.immediate_finishes.push((stream_id, params));
-			return;
-		};
-		let cancellation = CancellationToken::new();
-		self.streams.insert(stream_id, PlanetStream {
-			request: params,
-			allowed_tick: request.allowed_tick,
-			cancellation: cancellation.clone(),
-			dirty_state: DirtyState::UpToDate,
-			finished: false,
-		});
-		self.by_params.entry(params).or_default().insert(stream_id);
-		self.requests.entry(params.grid).or_default().insert(params);
-
-		let guard = PlanetFinishGuard { stream_id, sender: self.sender.clone() };
-		let Some(active_region) = params.area.intersection(tile.bounds) else { return; };
-		let negative_areas: Vec<NonZeroRegion> = self.negative_areas.get(&params.grid)
-			.into_iter()
-			.flatten()
-			.copied()
-			.filter(|area| area.intersects(active_region))
-			.collect();
-		if negative_areas.iter().any(|neg| neg.contains_region(active_region)) {
-			return;
-		}
-		let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
-
-		let use_basic_voxel = match voxel_type {
-			Some(id) if id == BasicVoxel::TYPE_INFO.id && lod == 0 => true,
-			Some(id) if id == LodVoxel::TYPE_INFO.id => false,
-			_ => lod == 0,
-		};
-
-		AsyncPriorityTaskPool::get().spawn(1.0, async move {
-			let _guard = guard;
-			let _span = bevy::log::info_span!("PlanetSource build").entered();
-			let voxels = if use_basic_voxel {
-				build_planet_region(tile_index, region, lod, &negative_areas, &cancellation, planet_voxel)
-			} else {
-				build_planet_region(tile_index, region, lod, &negative_areas, &cancellation, planet_lod_voxel)
+	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+		for req in requests {
+			let stream_id = req.stream_id;
+			let request = &req.request;
+			let params = request.params;
+			let Some(tile_index) = self.tile_index(params.grid) else {
+				self.immediate_finishes.push((stream_id, params));
+				continue;
 			};
-			if !cancellation.is_cancelled() && let Some(voxels) = voxels {
-				let _ = _guard.sender.send(PlanetMessage::Voxels(stream_id, VoxelRegionResult { area: region, lod, voxels }));
+			let Some(tile) = planet_tiles().get(tile_index) else {
+				self.immediate_finishes.push((stream_id, params));
+				continue;
+			};
+			let cancellation = CancellationToken::new();
+			self.streams.insert(stream_id, PlanetStream {
+				request: params,
+				allowed_tick: request.allowed_tick,
+				cancellation: cancellation.clone(),
+				dirty_state: DirtyState::UpToDate,
+				finished: false,
+			});
+			self.by_params.entry(params).or_default().insert(stream_id);
+			self.requests.entry(params.grid).or_default().insert(params);
+
+			let guard = PlanetFinishGuard { stream_id, sender: self.sender.clone() };
+			let Some(active_region) = params.area.intersection(tile.bounds) else { continue; };
+			let negative_areas: Vec<NonZeroRegion> = self.negative_areas.get(&params.grid)
+				.into_iter()
+				.flatten()
+				.copied()
+				.filter(|area| area.intersects(active_region))
+				.collect();
+			if negative_areas.iter().any(|neg| neg.contains_region(active_region)) {
+				continue;
 			}
-		});
+			let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
+
+			let use_basic_voxel = match voxel_type {
+				Some(id) if id == BasicVoxel::TYPE_INFO.id && lod == 0 => true,
+				Some(id) if id == LodVoxel::TYPE_INFO.id => false,
+				_ => lod == 0,
+			};
+
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _guard = guard;
+				let _span = bevy::log::info_span!("PlanetSource build").entered();
+				let voxels = if use_basic_voxel {
+					build_planet_region(tile_index, region, lod, &negative_areas, &cancellation, planet_voxel)
+				} else {
+					build_planet_region(tile_index, region, lod, &negative_areas, &cancellation, planet_lod_voxel)
+				};
+				if !cancellation.is_cancelled() && let Some(voxels) = voxels {
+					let _ = _guard.sender.send(PlanetMessage::Voxels(stream_id, VoxelRegionResult { area: region, lod, voxels }));
+				}
+			});
+		}
 	}
 
-	fn cancel(&mut self, params: &VoxelRequest, latest: DirtyState, oldest: Option<u64>) {
-		let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
-			.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
-			.copied()
-			.collect();
-		for stream in cancelled {
-			self.remove_stream(stream);
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, VoxelData>]) {
+		for &StreamCancelArgs { params, latest, oldest } in cancels {
+			let cancelled: Vec<_> = self.by_params.get(params).into_iter().flatten()
+				.filter(|stream| self.streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+				.copied()
+				.collect();
+			for stream in cancelled {
+				self.remove_stream(stream);
+			}
 		}
 	}
 }
 
 impl SimpleFulfillerAPI<ChunkData> for ProceduralPlanetSource {
-	fn cost(&self, request: &Request<ChunkData>) -> Option<f32> {
-		let (grid, chunk) = request.params;
-		(self.serves(grid) && self.negative_areas.get(&grid).is_none_or(|areas| !areas.contains(&chunk_region(chunk)))).then_some(1.0)
+	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+		requests.iter().map(|request| {
+			let (grid, chunk) = request.params;
+			(self.serves(grid) && self.negative_areas.get(&grid).is_none_or(|areas| !areas.contains(&chunk_region(chunk)))).then_some(1.0)
+		}).collect()
 	}
 
-	fn request(&mut self, request: Request<ChunkData>) {
-		let (grid, chunk) = request.params;
-		let Some(tile_index) = self.tile_index(grid) else {
-			self.immediate_chunk_passes.push(((grid, chunk), None));
-			return;
-		};
-		let chunk_area = chunk_region(chunk);
-		let Some(_) = planet_tiles().get(tile_index).filter(|tile| tile.bounds.intersects(chunk_area)) else {
-			self.immediate_chunk_passes.push(((grid, chunk), None));
-			return;
-		};
-		if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
-			in_flight.allowed_ticks.push(request.allowed_tick);
-			return;
-		}
-		let id = self.next_chunk_request_id;
-		self.next_chunk_request_id += 1;
-		let cancellation = CancellationToken::new();
-		let sender = self.sender.clone();
-		self.chunk_requests.insert((grid, chunk), PlanetChunkRequest {
-			id,
-			allowed_ticks: vec![request.allowed_tick],
-			cancellation: cancellation.clone(),
-		});
-		AsyncPriorityTaskPool::get().spawn(1.0, async move {
-			let _span = bevy::log::info_span!("PlanetSource chunk build").entered();
-			if cancellation.is_cancelled() { return; }
-			let voxels = build_planet_region(tile_index, chunk_area, 0, &[], &cancellation, planet_voxel).map(Arc::new);
-			if !cancellation.is_cancelled() {
-				let _ = sender.send(PlanetMessage::Chunk((grid, chunk), id, voxels));
+	fn request(&mut self, requests: &mut [Option<Request<ChunkData>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			let (grid, chunk) = request.params;
+			let Some(tile_index) = self.tile_index(grid) else {
+				self.immediate_chunk_passes.push(((grid, chunk), None));
+				continue;
+			};
+			let chunk_area = chunk_region(chunk);
+			let Some(_) = planet_tiles().get(tile_index).filter(|tile| tile.bounds.intersects(chunk_area)) else {
+				self.immediate_chunk_passes.push(((grid, chunk), None));
+				continue;
+			};
+			if let Some(in_flight) = self.chunk_requests.get_mut(&(grid, chunk)) {
+				in_flight.allowed_ticks.push(request.allowed_tick);
+				continue;
 			}
-		});
+			let id = self.next_chunk_request_id;
+			self.next_chunk_request_id += 1;
+			let cancellation = CancellationToken::new();
+			let sender = self.sender.clone();
+			self.chunk_requests.insert((grid, chunk), PlanetChunkRequest {
+				id,
+				allowed_ticks: vec![request.allowed_tick],
+				cancellation: cancellation.clone(),
+			});
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _span = bevy::log::info_span!("PlanetSource chunk build").entered();
+				if cancellation.is_cancelled() { return; }
+				let voxels = build_planet_region(tile_index, chunk_area, 0, &[], &cancellation, planet_voxel).map(Arc::new);
+				if !cancellation.is_cancelled() {
+					let _ = sender.send(PlanetMessage::Chunk((grid, chunk), id, voxels));
+				}
+			});
+		}
 	}
 
-	fn cancel(&mut self, params: &(GridId, IVec3), latest: DirtyState, oldest: Option<u64>) {
-		if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
-			self.immediate_chunk_passes.retain(|(pending, _)| pending != params);
-		}
-		if let Some(in_flight) = self.chunk_requests.get_mut(params) {
-			in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
-			if in_flight.allowed_ticks.is_empty() {
-				in_flight.cancellation.cancel();
-				self.chunk_requests.remove(params);
+	fn cancel(&mut self, cancels: &[SimpleCancelArgs<'_, ChunkData>]) {
+		for &SimpleCancelArgs { params, latest, oldest } in cancels {
+			if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
+				self.immediate_chunk_passes.retain(|(pending, _)| pending != params);
+			}
+			if let Some(in_flight) = self.chunk_requests.get_mut(params) {
+				in_flight.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if in_flight.allowed_ticks.is_empty() {
+					in_flight.cancellation.cancel();
+					self.chunk_requests.remove(params);
+				}
 			}
 		}
 	}
 }
 
 impl OwnershipFulfillerAPI<ChunkData> for ProceduralPlanetSource {
-	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, &(grid, chunk): &(GridId, IVec3)) {
-		let area = chunk_region(chunk);
-		if self.serves(grid) && self.negative_areas.entry(grid).or_default().insert(area) {
-			self.pending_mass_transfers.insert((grid, chunk));
-			self.mark_in_flight_dirty(grid, area, chunk_ownership_tick(ownership_params));
+	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
+		let tick = chunk_ownership_tick(ownership_params);
+		for &&(grid, chunk) in params {
+			let area = chunk_region(chunk);
+			if self.serves(grid) && self.negative_areas.entry(grid).or_default().insert(area) {
+				self.pending_mass_transfers.insert((grid, chunk));
+				self.mark_in_flight_dirty(grid, area, tick);
+			}
 		}
 	}
 
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &(GridId, IVec3), _: DirtyState, _: Option<Option<Arc<Voxels>>>) {}
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut [Option<GainOwnershipArgs<ChunkData>>]) {}
 }
 
 impl gather::ProducingNodeAPI<NodeBoundsParts> for ProceduralPlanetSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<NodeBoundsParts>) {
-		self.pending_bounds.push((stream_id, request.params, request.allowed_tick));
+	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+		for req in requests {
+			self.pending_bounds.push((req.stream_id, req.request.params, req.request.allowed_tick));
+		}
 	}
 
-	fn cancel(&mut self, id: &SceneNodeId, latest: DirtyState, oldest: Option<u64>) {
-		self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, NodeBoundsParts>]) {
+		for &StreamCancelArgs { params: id, latest, oldest } in cancels {
+			self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+		}
 	}
 }
 
 impl gather::ProducingNodeAPI<GridMassParts> for ProceduralPlanetSource {
-	fn request(&mut self, stream_id: StreamId, request: Request<GridMassParts>) {
-		let grid = request.params;
-		let Some(tile_index) = self.tile_index(grid) else {
-			self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, None));
-			return;
-		};
-		if planet_tiles().get(tile_index).is_none() {
-			self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, None));
-			return;
-		}
-		if let Some(&properties) = self.tile_masses.get(&tile_index) {
-			self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, Some(properties)));
-			return;
-		}
-		let cancellation = CancellationToken::new();
-		self.mass_streams.insert(stream_id, PlanetMassStream {
-			grid,
-			allowed_tick: request.allowed_tick,
-			cancellation: cancellation.clone(),
-		});
-		self.mass_by_grid.entry(grid).or_default().insert(stream_id);
-
-		let sender = self.sender.clone();
-		AsyncPriorityTaskPool::get().spawn(1.0, async move {
-			let _span = bevy::log::info_span!("PlanetSource mass").entered();
-			if let Some(properties) = planet_mass_properties(tile_index, &cancellation)
-				&& !cancellation.is_cancelled()
-			{
-				let _ = sender.send(PlanetMessage::Mass(stream_id, tile_index, properties));
+	fn request(&mut self, requests: &[StreamRequestArgs<GridMassParts>]) {
+		for req in requests {
+			let stream_id = req.stream_id;
+			let request = &req.request;
+			let grid = request.params;
+			let Some(tile_index) = self.tile_index(grid) else {
+				self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, None));
+				continue;
+			};
+			if planet_tiles().get(tile_index).is_none() {
+				self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, None));
+				continue;
 			}
-		});
+			if let Some(&properties) = self.tile_masses.get(&tile_index) {
+				self.immediate_mass_passes.push((stream_id, grid, request.allowed_tick, Some(properties)));
+				continue;
+			}
+			let cancellation = CancellationToken::new();
+			self.mass_streams.insert(stream_id, PlanetMassStream {
+				grid,
+				allowed_tick: request.allowed_tick,
+				cancellation: cancellation.clone(),
+			});
+			self.mass_by_grid.entry(grid).or_default().insert(stream_id);
+
+			let sender = self.sender.clone();
+			AsyncPriorityTaskPool::get().spawn(1.0, async move {
+				let _span = bevy::log::info_span!("PlanetSource mass").entered();
+				if let Some(properties) = planet_mass_properties(tile_index, &cancellation)
+					&& !cancellation.is_cancelled()
+				{
+					let _ = sender.send(PlanetMessage::Mass(stream_id, tile_index, properties));
+				}
+			});
+		}
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		self.immediate_mass_passes.retain(|&(_, pending_grid, allowed_tick, _)| {
-			pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest)
-		});
-		let cancelled: Vec<_> = self.mass_by_grid.get(grid).into_iter().flatten()
-			.filter(|stream| self.mass_streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
-			.copied()
-			.collect();
-		for stream in cancelled {
-			self.remove_mass_stream(stream);
+	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, GridMassParts>]) {
+		for &StreamCancelArgs { params: grid, latest, oldest } in cancels {
+			self.immediate_mass_passes.retain(|&(_, pending_grid, allowed_tick, _)| {
+				pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest)
+			});
+			let cancelled: Vec<_> = self.mass_by_grid.get(grid).into_iter().flatten()
+				.filter(|stream| self.mass_streams.get(stream).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest)))
+				.copied()
+				.collect();
+			for stream in cancelled {
+				self.remove_mass_stream(stream);
+			}
 		}
 	}
 }
@@ -399,7 +426,8 @@ fn dirty_planet_source(
 	let mass_tick = mass.current_tick();
 	for (grid, removed) in std::mem::take(&mut node.pending_mass_removals) {
 		if !node.serves(grid) { continue; }
-		mass.mark_dirty(&grid, mass_tick, Some(&MassDelta { removed, ..default() }));
+		let delta = MassDelta { removed, ..default() };
+		mass.mark_dirty(&[StreamDirtyDataArgs { params: &grid, last_clean_tick: mass_tick, diff: Some(&delta) }]);
 	}
 }
 
@@ -425,9 +453,9 @@ fn pass_planet_mass(
 		if let Some(&given_away) = given_away_mass.get(&grid) {
 			properties = properties.replaced([(given_away, MassProperties::ZERO)]);
 		}
-		mass.push(entity, stream_id, &grid, DirtyState::UpToDate, MassPart { properties, error: MassError::ZERO });
+		mass.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &grid, dirty_state: DirtyState::UpToDate, data: MassPart { properties, error: MassError::ZERO } })]);
 	}
-	mass.finish(entity, stream_id, &grid);
+	mass.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &grid }]);
 }
 
 fn pass_planet_data(
@@ -445,9 +473,9 @@ fn pass_planet_data(
 			&& let Some(tile_index) = node.tile_index(grid)
 			&& let Some(tile) = planet_tiles().get(tile_index)
 		{
-			bounds.push(entity, stream_id, &node_id, DirtyState::UpToDate, tile.bounds);
+			bounds.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &node_id, dirty_state: DirtyState::UpToDate, data: tile.bounds })]);
 		}
-		bounds.finish(entity, stream_id, &node_id);
+		bounds.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &node_id }]);
 	}
 	for (stream_id, grid, _, properties) in std::mem::take(&mut node.immediate_mass_passes) {
 		pass_planet_mass(entity, stream_id, grid, properties, &node.given_away_mass, &mut mass);
@@ -462,28 +490,28 @@ fn pass_planet_data(
 		}
 	}
 	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
-		voxels.finish(entity, stream_id, &params);
+		voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &params }]);
 	}
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		finish_planet_chunk_transfer(node, params.0, params.1);
-		chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+		chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state: DirtyState::UpToDate, data })]);
 	}
 	for message in messages {
 		match message {
 			PlanetMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxels.push(entity, stream_id, &stream.request, stream.dirty_state, Arc::new(result));
+				voxels.push(&mut [Some(GatherPushArgs { source_entity: entity, stream_id, params: &stream.request, dirty_state: stream.dirty_state, data: Arc::new(result) })]);
 			}
 			PlanetMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxels.finish(entity, stream_id, &stream.request);
+				voxels.finish(&[GatherFinishArgs { source_entity: entity, stream_id, params: &stream.request }]);
 			}
 			PlanetMessage::Chunk(params, id, data) => {
 				if node.chunk_requests.get(&params).is_some_and(|state| state.id == id) {
 					node.chunk_requests.remove(&params);
 					finish_planet_chunk_transfer(node, params.0, params.1);
-					chunks.pass_data(entity, &params, DirtyState::UpToDate, data);
+					chunks.pass_data(&mut [Some(StoragePassDataArgs { fulfiller: entity, params: &params, dirty_state: DirtyState::UpToDate, data })]);
 				}
 			}
 			PlanetMessage::Mass(..) => {}

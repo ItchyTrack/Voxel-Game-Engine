@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 bevy = { workspace = true }
 rustc-hash = { workspace = true }
+smallvec = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 bile-math = { workspace = true }
 bile-data = { workspace = true }

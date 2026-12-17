@@ -4,9 +4,10 @@ use bevy::prelude::*;
 use bile_components::ComponentData;
 use bile_data::{
 	DataType, DirtyState, Request,
-	simple::api::{DataDirtier, DataPasser, SimpleFulfillerAPI},
-	streaming::api::{Requester, SimpleRequesterAPI, StreamId},
+	simple::api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+	streaming::api::{DirtyDataArgs as StreamDirtyDataArgs, FinishArgs, PushArgs, Requester, SimpleRequesterAPI},
 };
+use smallvec::SmallVec;
 use voxel_data::grid::GridId;
 use voxel_sources::{Gathered, StreamGatherer};
 
@@ -90,30 +91,44 @@ pub struct GridMassNode {
 }
 
 impl SimpleFulfillerAPI<GridMass> for GridMassNode {
-	fn cost(&self, _request: &Request<GridMass>) -> Option<f32> { Some(1.0) }
-
-	fn request(&mut self, request: Request<GridMass>) {
-		self.requested.push(request.params);
+	fn cost(&self, requests: &[Request<GridMass>]) -> SmallVec<[Option<f32>; 4]> {
+		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn cancel(&mut self, grid: &GridId, latest: DirtyState, oldest: Option<u64>) {
-		// It only passes up to date mass, so it stops when everything is cancelled
-		if latest != DirtyState::UpToDate || oldest.is_some() { return; }
-		self.cancelled.push(*grid);
+	fn request(&mut self, requests: &mut [Option<Request<GridMass>>]) {
+		for request in requests {
+			let Some(request) = request.take() else { continue };
+			self.requested.push(request.params);
+		}
+	}
+
+	fn cancel(&mut self, cancels: &[CancelArgs<'_, GridMass>]) {
+		for cancel in cancels {
+			// It only passes up to date mass, so it stops when everything is cancelled
+			if cancel.latest != DirtyState::UpToDate || cancel.oldest.is_some() { continue; }
+			self.cancelled.push(*cancel.params);
+		}
 	}
 }
 
 impl SimpleRequesterAPI<GridMassParts> for GridMassNode {
-	fn push(&mut self, stream_id: StreamId, grid: &GridId, dirty_state: DirtyState, part: MassPart) {
-		self.gatherer.push_data(stream_id, grid, dirty_state, part);
+	fn push(&mut self, pushes: &mut [Option<PushArgs<'_, GridMassParts>>]) {
+		for push in pushes {
+			let Some(PushArgs { stream_id, params: grid, dirty_state, data: part }) = push.take() else { continue };
+			self.gatherer.push_data(stream_id, grid, dirty_state, part);
+		}
 	}
 
-	fn finish(&mut self, stream_id: StreamId, grid: &GridId) {
-		self.gatherer.finish_data(stream_id, grid);
+	fn finish(&mut self, finishes: &[FinishArgs<'_, GridMassParts>]) {
+		for finish in finishes {
+			self.gatherer.finish_data(finish.stream_id, finish.params);
+		}
 	}
 
-	fn dirty_data(&mut self, grid: &GridId, _last_clean_tick: u64, delta: Option<&MassDelta>) {
-		self.gatherer.dirty_data(grid, delta);
+	fn dirty_data(&mut self, dirtied: &[StreamDirtyDataArgs<'_, GridMassParts>]) {
+		for dirty in dirtied {
+			self.gatherer.dirty_data(dirty.params, dirty.diff);
+		}
 	}
 }
 
@@ -130,7 +145,12 @@ pub(crate) fn update_grid_masses(
 	}
 	for grid in std::mem::take(&mut node.requested) {
 		match node.masses.get(&grid) {
-			Some(mass) => passer.pass_data(entity, &grid, DirtyState::UpToDate, Some(*mass)),
+			Some(mass) => passer.pass_data(&mut [Some(StoragePassDataArgs {
+				fulfiller: entity,
+				params: &grid,
+				dirty_state: DirtyState::UpToDate,
+				data: Some(*mass),
+			})]),
 			None => node.gatherer.request(&mut requester, entity, grid),
 		}
 	}
@@ -139,7 +159,12 @@ pub(crate) fn update_grid_masses(
 			Gathered::Complete(grid, parts) => {
 				let mass = GridMassProperties::from_parts(&parts);
 				node.masses.insert(grid, mass);
-				passer.pass_data(entity, &grid, DirtyState::UpToDate, Some(mass));
+				passer.pass_data(&mut [Some(StoragePassDataArgs {
+					fulfiller: entity,
+					params: &grid,
+					dirty_state: DirtyState::UpToDate,
+					data: Some(mass),
+				})]);
 			}
 			Gathered::Dirty(grid, Some(delta)) => {
 				let Some(mass) = node.masses.get_mut(&grid) else { continue };
@@ -160,6 +185,6 @@ pub(crate) fn dirty_grid_masses(node: Single<&mut GridMassNode>, mut dirtier: Da
 	if node.dirtied.is_empty() { return; }
 	let tick = dirtier.current_tick();
 	for grid in std::mem::take(&mut node.dirtied) {
-		dirtier.mark_dirty(&grid, tick, None);
+		dirtier.mark_dirty(&[DirtyDataArgs { params: &grid, last_clean_tick: tick, diff: None }]);
 	}
 }

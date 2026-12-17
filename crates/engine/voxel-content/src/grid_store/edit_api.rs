@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bevy::{ecs::system::SystemParam, prelude::*};
-use bile_data::simple::ownership::api::DataTransferer;
+use bile_data::simple::ownership::api::{DataTransferer, TransferArgs};
 use tile_data::{chunk_region, chunks_in};
 use voxel_data::grid::{Grid, GridId};
 use voxel_mass::{
@@ -106,7 +106,7 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 		// previous owner builds the baseline chunk.
 		let mut transferer = self.store.p1();
 		for chunk in acquiring {
-			transferer.transfer(store_entity, (grid, chunk));
+			transferer.transfer(&mut [Some(TransferArgs { to: store_entity, params: (grid, chunk) })]);
 		}
 		Ok((edit_id, generation))
 	}
