@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, Request,
+	CostArgs, DirtyState, ParamId,
 	cancel_range::in_cancel_range,
 	simple::{
 		self,
-		api::{CancelArgs as SimpleCancelArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+		api::{CancelArgs as SimpleCancelArgs, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs},
 		ownership::api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
 	},
 	streaming::{api::{CancelArgs as StreamCancelArgs, StreamId, StreamRequestArgs}, gather::{self, GatherFinishArgs, GatherPushArgs}},
@@ -15,7 +15,7 @@ use bile_data::{
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::{TileIndex, TileKeySet};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use tile_data::{chunk_of, chunk_origin, chunk_region};
 use voxel_data::{grid::GridId, voxels::Voxels};
@@ -40,11 +40,16 @@ pub struct ClientChunkSource {
 }
 
 struct ClientVoxelStream {
-	request: VoxelRequest,
 	allowed_tick: DirtyState,
 	cancellation: Option<CancellationToken>,
 	dirty_state: DirtyState,
 	finished: bool,
+}
+
+struct ChunkActiveState {
+	param_id: ParamId,
+	waiting: SmallVec<[DirtyState; 2]>,
+	delivered: bool,
 }
 
 struct ClientChunkStream {
@@ -60,15 +65,18 @@ pub(super) struct ClientChunkSourceNode {
 	given_chunks: FxHashMap<GridId, TileKeySet<ChunkKey>>,
 	state: Arc<ClientChunkSourceState>,
 	streams: FxHashMap<StreamId, ClientVoxelStream>,
-	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
+	voxel_param_ids: FxHashMap<VoxelRequest, ParamId>,
+	voxel_by_param: FxHashMap<ParamId, (VoxelRequest, SmallVec<[StreamId; 1]>)>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
-	immediate_finishes: Vec<(StreamId, VoxelRequest)>,
+	immediate_finishes: Vec<StreamId>,
 	next_chunk_stream_id: u64,
 	chunk_streams: FxHashMap<StreamId, ClientChunkStream>,
 	chunk_streams_by_params: FxHashMap<(GridId, IVec3), StreamId>,
+	active_chunks: FxHashMap<(GridId, IVec3), ChunkActiveState>,
+	chunk_by_param: FxHashMap<ParamId, (GridId, IVec3)>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
-	pending_bounds: Vec<(StreamId, SceneNodeId, DirtyState)>,
-	bounds_streams: FxHashMap<StreamId, (SceneNodeId, DirtyState, CancellationToken)>,
+	pending_bounds: Vec<(StreamId, SceneNodeId, ParamId, DirtyState)>,
+	bounds_streams: FxHashMap<StreamId, (SceneNodeId, ParamId, DirtyState, CancellationToken)>,
 }
 
 impl ClientChunkSourceNode {
@@ -77,12 +85,15 @@ impl ClientChunkSourceNode {
 			given_chunks: FxHashMap::default(),
 			state: source.state.clone(),
 			streams: FxHashMap::default(),
-			by_params: FxHashMap::default(),
+			voxel_param_ids: FxHashMap::default(),
+			voxel_by_param: FxHashMap::default(),
 			requests: FxHashMap::default(),
 			immediate_finishes: Vec::new(),
 			next_chunk_stream_id: 1 << 63,
 			chunk_streams: FxHashMap::default(),
 			chunk_streams_by_params: FxHashMap::default(),
+			active_chunks: FxHashMap::default(),
+			chunk_by_param: FxHashMap::default(),
 			immediate_chunk_passes: Vec::new(),
 			pending_bounds: Vec::new(),
 			bounds_streams: FxHashMap::default(),
@@ -94,14 +105,18 @@ impl ClientChunkSourceNode {
 	}
 
 	fn mark_in_flight_dirty_regions(&mut self, grid: GridId, regions: &[NonZeroRegion], tick: u64) {
-		let Self { requests, by_params, streams, .. } = self;
+		let Self { requests, voxel_param_ids, voxel_by_param, streams, .. } = self;
 		let Some(index) = requests.get(&grid) else { return };
 		index.for_each_overlapping_any(regions, |request| {
-			for stream_id in by_params.get(&request).into_iter().flatten() {
-				if let Some(stream) = streams.get_mut(stream_id)
-					&& !stream.finished
-				{
-					stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
+			if let Some(&param_id) = voxel_param_ids.get(&request)
+				&& let Some((_, stream_list)) = voxel_by_param.get(&param_id)
+			{
+				for stream_id in stream_list {
+					if let Some(stream) = streams.get_mut(stream_id)
+						&& !stream.finished
+					{
+						stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
+					}
 				}
 			}
 		});
@@ -113,17 +128,18 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 		let mut added_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 		for req in requests {
 			let stream_id = req.stream_id;
-			let request = &req.request;
-			let params = request.params;
+			let param_id = req.param_id;
+			let params = req.params;
 			if !self.serves(params.grid) {
-				self.immediate_finishes.push((stream_id, params));
+				self.immediate_finishes.push(stream_id);
 				continue;
 			}
-			let entry = self.by_params.entry(params).or_default();
+			self.voxel_param_ids.insert(params, param_id);
+			let (_, entry) = self.voxel_by_param.entry(param_id).or_insert_with(|| (params, SmallVec::new()));
 			if entry.is_empty() {
 				added_requests.push(params);
 			}
-			entry.insert(stream_id);
+			entry.push(stream_id);
 
 			let mut excluded_chunks = HashSet::new();
 			if let Some(given) = self.given_chunks.get(&params.grid) {
@@ -136,20 +152,18 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 				== i128::from(chunk_span.x) * i128::from(chunk_span.y) * i128::from(chunk_span.z);
 			if all_excluded {
 				self.streams.insert(stream_id, ClientVoxelStream {
-					request: params,
-					allowed_tick: request.allowed_tick,
+					allowed_tick: req.allowed_tick,
 					cancellation: None,
 					dirty_state: DirtyState::UpToDate,
 					finished: false,
 				});
-				self.immediate_finishes.push((stream_id, params));
+				self.immediate_finishes.push(stream_id);
 				continue;
 			}
 
 			let cancellation = CancellationToken::new();
 			self.streams.insert(stream_id, ClientVoxelStream {
-				request: params,
-				allowed_tick: request.allowed_tick,
+				allowed_tick: req.allowed_tick,
 				cancellation: Some(cancellation.clone()),
 				dirty_state: DirtyState::UpToDate,
 				finished: false,
@@ -164,10 +178,10 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, VoxelData>]) {
+	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
 		let mut removed_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
-		for &StreamCancelArgs { params, latest, oldest } in cancels {
-			let Some(streams) = self.by_params.get_mut(params) else { continue };
+		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+			let Some((_, streams)) = self.voxel_by_param.get_mut(&param_id) else { continue };
 			streams.retain(|stream_id| {
 				let cancel = self.streams.get(stream_id).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest));
 				if cancel && let Some(stream) = self.streams.remove(stream_id)
@@ -178,8 +192,9 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 				!cancel
 			});
 			if streams.is_empty() {
-				self.by_params.remove(params);
-				removed_requests.push(*params);
+				let (params, _) = self.voxel_by_param.remove(&param_id).expect("checked Some");
+				self.voxel_param_ids.remove(&params);
+				removed_requests.push(params);
 			}
 		}
 		if !removed_requests.is_empty() {
@@ -198,17 +213,24 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 }
 
 impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
-	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, requests: &[CostArgs<'_, ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| {
-			let (grid, chunk) = request.params;
+			let &(grid, chunk) = request.params;
 			(self.serves(grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(ChunkKey(chunk)))).then_some(1.0)
 		}).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<Request<ChunkData>>]) {
+	fn request(&mut self, requests: &mut [Option<RequestArgs<ChunkData>>]) {
 		for request in requests {
-			let Some(request) = request.take() else { continue };
-			let (grid, chunk) = request.params;
+			let Some(RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
+			self.chunk_by_param.insert(param_id, (grid, chunk));
+			let active = self.active_chunks.entry((grid, chunk)).or_insert_with(|| ChunkActiveState {
+				param_id,
+				waiting: SmallVec::new(),
+				delivered: false,
+			});
+			active.param_id = param_id;
+			active.waiting.push(allowed_tick);
 			if !self.serves(grid) {
 				self.immediate_chunk_passes.push(((grid, chunk), None));
 				continue;
@@ -216,7 +238,7 @@ impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 			if let Some(&stream_id) = self.chunk_streams_by_params.get(&(grid, chunk))
 				&& let Some(stream) = self.chunk_streams.get_mut(&stream_id)
 			{
-				stream.allowed_ticks.push(request.allowed_tick);
+				stream.allowed_ticks.push(allowed_tick);
 				continue;
 			}
 			let stream_id = StreamId(self.next_chunk_stream_id);
@@ -225,7 +247,7 @@ impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 			self.chunk_streams.insert(stream_id, ClientChunkStream {
 				grid,
 				chunk,
-				allowed_ticks: vec![request.allowed_tick],
+				allowed_ticks: vec![allowed_tick],
 				cancellation: cancellation.clone(),
 				voxels: None,
 			});
@@ -235,15 +257,31 @@ impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[SimpleCancelArgs<'_, ChunkData>]) {
-		for &SimpleCancelArgs { params, latest, oldest } in cancels {
-			let Some(&stream_id) = self.chunk_streams_by_params.get(params) else { continue };
-			let Some(stream) = self.chunk_streams.get_mut(&stream_id) else { continue };
-			stream.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
-			if stream.allowed_ticks.is_empty() {
-				let stream = self.chunk_streams.remove(&stream_id).expect("It was just found");
-				self.chunk_streams_by_params.remove(params);
-				stream.cancellation.cancel();
+	fn cancel(&mut self, cancels: &[SimpleCancelArgs]) {
+		for &SimpleCancelArgs { param_id, latest, oldest } in cancels {
+			let Some(&key) = self.chunk_by_param.get(&param_id) else { continue };
+			if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
+				self.immediate_chunk_passes.retain(|&(pending, _)| pending != key);
+			}
+			if let Some(&stream_id) = self.chunk_streams_by_params.get(&key)
+				&& let Some(stream) = self.chunk_streams.get_mut(&stream_id)
+			{
+				stream.allowed_ticks.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if stream.allowed_ticks.is_empty() {
+					let stream = self.chunk_streams.remove(&stream_id).expect("It was just found");
+					self.chunk_streams_by_params.remove(&key);
+					stream.cancellation.cancel();
+				}
+			}
+			if let Some(active) = self.active_chunks.get_mut(&key) {
+				active.waiting.retain(|&mut allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if latest == DirtyState::UpToDate && oldest.is_none() {
+					active.delivered = false;
+				}
+				if !active.delivered && active.waiting.is_empty() {
+					self.active_chunks.remove(&key);
+					self.chunk_by_param.remove(&param_id);
+				}
 			}
 		}
 	}
@@ -276,19 +314,19 @@ impl OwnershipFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 impl gather::ProducingNodeAPI<NodeBoundsParts> for ClientChunkSourceNode {
 	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
 		for req in requests {
-			self.pending_bounds.push((req.stream_id, req.request.params, req.request.allowed_tick));
+			self.pending_bounds.push((req.stream_id, req.params, req.param_id, req.allowed_tick));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, NodeBoundsParts>]) {
-		for &StreamCancelArgs { params: id, latest, oldest } in cancels {
-			self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
+		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+			self.pending_bounds.retain(|&(_, _, pending_param_id, allowed_tick)| pending_param_id != param_id || !in_cancel_range(allowed_tick, latest, oldest));
 			let cancelled: Vec<_> = self.bounds_streams.iter()
-				.filter(|(_, (stream_node, allowed_tick, _))| *stream_node == *id && in_cancel_range(*allowed_tick, latest, oldest))
+				.filter(|(_, (_, stream_param_id, allowed_tick, _))| *stream_param_id == param_id && in_cancel_range(*allowed_tick, latest, oldest))
 				.map(|(&stream_id, _)| stream_id)
 				.collect();
 			for stream_id in cancelled {
-				if let Some((_, _, cancellation)) = self.bounds_streams.remove(&stream_id) {
+				if let Some((_, _, _, cancellation)) = self.bounds_streams.remove(&stream_id) {
 					cancellation.cancel();
 				}
 			}
@@ -305,38 +343,52 @@ pub(super) fn pass_client_data(
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
-	let mut voxel_pushes: SmallVec<[(StreamId, VoxelRequest, DirtyState, Option<<VoxelData as bile_data::DataType>::Data>); 8]> = SmallVec::new();
-	let mut voxel_finishes: SmallVec<[(StreamId, VoxelRequest); 8]> = SmallVec::new();
-	let mut bound_pushes: SmallVec<[(StreamId, SceneNodeId, NonZeroRegion); 8]> = SmallVec::new();
-	let mut bound_finishes: SmallVec<[(StreamId, SceneNodeId); 8]> = SmallVec::new();
-	let mut chunk_passes: SmallVec<[((GridId, IVec3), Option<Option<Arc<Voxels>>>); 8]> = SmallVec::new();
+	let mut voxel_pushes: SmallVec<[Option<GatherPushArgs<VoxelData>>; 8]> = SmallVec::new();
+	let mut voxel_finishes: SmallVec<[GatherFinishArgs; 8]> = SmallVec::new();
+	let mut bound_pushes: SmallVec<[Option<GatherPushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
+	let mut bound_finishes: SmallVec<[GatherFinishArgs; 8]> = SmallVec::new();
+	let mut chunk_passes: SmallVec<[Option<StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
 
-	for (stream_id, params) in std::mem::take(&mut node.immediate_finishes) {
+	for stream_id in std::mem::take(&mut node.immediate_finishes) {
 		if let Some(stream) = node.streams.get_mut(&stream_id) {
 			if stream.finished { continue; }
 			stream.finished = true;
 		}
-		voxel_finishes.push((stream_id, params));
+		voxel_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
 	}
-	for (stream_id, node_id, allowed_tick) in std::mem::take(&mut node.pending_bounds) {
+	for (stream_id, node_id, param_id, allowed_tick) in std::mem::take(&mut node.pending_bounds) {
 		if !scene_nodes.entity(node_id).is_some_and(|grid| node.serves(grid)) {
-			bound_finishes.push((stream_id, node_id));
+			bound_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
 			continue;
 		}
 		let cancellation = CancellationToken::new();
-		node.bounds_streams.insert(stream_id, (node_id, allowed_tick, cancellation.clone()));
+		node.bounds_streams.insert(stream_id, (node_id, param_id, allowed_tick, cancellation.clone()));
 		node.state.presence.lock().unwrap().request(stream_id, cancellation, node_id);
 	}
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
-		chunk_passes.push((params, Some(data)));
+		let Some(active) = node.active_chunks.get_mut(&params) else { continue };
+		active.delivered = true;
+		active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
+		chunk_passes.push(Some(StoragePassDataArgs {
+			fulfiller: entity,
+			param_id: active.param_id,
+			dirty_state: DirtyState::UpToDate,
+			data,
+		}));
 	}
 
 	let voxel_events = node.state.loads.lock().unwrap().take_events();
 	for event in voxel_events {
 		match event {
 			ClientVoxelEvent::Voxels(stream_id, result) => {
-				if let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) {
-					voxel_pushes.push((stream_id, stream.request, stream.dirty_state, Some(Arc::new(result))));
+				if node.streams.get(&stream_id).is_some_and(|stream| !stream.finished) {
+					let stream = &node.streams[&stream_id];
+					voxel_pushes.push(Some(GatherPushArgs {
+						source_entity: entity,
+						stream_id,
+						dirty_state: stream.dirty_state,
+						data: Arc::new(result),
+					}));
 				} else if let Some(chunk_stream) = node.chunk_streams.get_mut(&stream_id) {
 					let offset = result.area.min() - chunk_origin(chunk_stream.chunk);
 					chunk_stream.voxels
@@ -347,10 +399,19 @@ pub(super) fn pass_client_data(
 			ClientVoxelEvent::Finished(stream_id) => {
 				if let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) {
 					stream.finished = true;
-					voxel_finishes.push((stream_id, stream.request));
+					voxel_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
 				} else if let Some(chunk_stream) = node.chunk_streams.remove(&stream_id) {
-					node.chunk_streams_by_params.remove(&(chunk_stream.grid, chunk_stream.chunk));
-					chunk_passes.push(((chunk_stream.grid, chunk_stream.chunk), Some(chunk_stream.voxels.map(Arc::new))));
+					let key = (chunk_stream.grid, chunk_stream.chunk);
+					node.chunk_streams_by_params.remove(&key);
+					let Some(active) = node.active_chunks.get_mut(&key) else { continue };
+					active.delivered = true;
+					active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
+					chunk_passes.push(Some(StoragePassDataArgs {
+						fulfiller: entity,
+						param_id: active.param_id,
+						dirty_state: DirtyState::UpToDate,
+						data: chunk_stream.voxels.map(Arc::new),
+					}));
 				}
 			}
 		}
@@ -360,62 +421,37 @@ pub(super) fn pass_client_data(
 	for event in presence_events {
 		match event {
 			ClientPresenceEvent::Region(stream_id, region) => {
-				let Some(&(node_id, _, _)) = node.bounds_streams.get(&stream_id) else { continue };
-				bound_pushes.push((stream_id, node_id, region));
+				if node.bounds_streams.contains_key(&stream_id) {
+					bound_pushes.push(Some(GatherPushArgs {
+						source_entity: entity,
+						stream_id,
+						dirty_state: DirtyState::UpToDate,
+						data: region,
+					}));
+				}
 			}
 			ClientPresenceEvent::Finished(stream_id) => {
-				let Some((node_id, _, _)) = node.bounds_streams.remove(&stream_id) else { continue };
-				bound_finishes.push((stream_id, node_id));
+				if node.bounds_streams.remove(&stream_id).is_some() {
+					bound_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
+				}
 			}
 		}
 	}
 
 	if !voxel_pushes.is_empty() {
-		let mut pushes: SmallVec<[Option<GatherPushArgs<'_, VoxelData>>; 8]> = voxel_pushes.iter_mut()
-			.map(|(stream_id, params, dirty_state, data)| Some(GatherPushArgs {
-				source_entity: entity,
-				stream_id: *stream_id,
-				params,
-				dirty_state: *dirty_state,
-				data: data.take().expect("Matched voxel push"),
-			}))
-			.collect();
-		voxels.push(&mut pushes);
+		voxels.push(&mut voxel_pushes);
 	}
 	if !voxel_finishes.is_empty() {
-		let finishes: SmallVec<[GatherFinishArgs<'_, VoxelData>; 8]> = voxel_finishes.iter()
-			.map(|(stream_id, params)| GatherFinishArgs { source_entity: entity, stream_id: *stream_id, params })
-			.collect();
-		voxels.finish(&finishes);
+		voxels.finish(&voxel_finishes);
 	}
 	if !bound_pushes.is_empty() {
-		let mut pushes: SmallVec<[Option<GatherPushArgs<'_, NodeBoundsParts>>; 8]> = bound_pushes.iter()
-			.map(|(stream_id, node_id, region)| Some(GatherPushArgs {
-				source_entity: entity,
-				stream_id: *stream_id,
-				params: node_id,
-				dirty_state: DirtyState::UpToDate,
-				data: *region,
-			}))
-			.collect();
-		bounds.push(&mut pushes);
+		bounds.push(&mut bound_pushes);
 	}
 	if !bound_finishes.is_empty() {
-		let finishes: SmallVec<[GatherFinishArgs<'_, NodeBoundsParts>; 8]> = bound_finishes.iter()
-			.map(|(stream_id, node_id)| GatherFinishArgs { source_entity: entity, stream_id: *stream_id, params: node_id })
-			.collect();
-		bounds.finish(&finishes);
+		bounds.finish(&bound_finishes);
 	}
 	if !chunk_passes.is_empty() {
-		let mut passes: SmallVec<[Option<StoragePassDataArgs<'_, ChunkData>>; 8]> = chunk_passes.iter_mut()
-			.map(|(params, data)| Some(StoragePassDataArgs {
-				fulfiller: entity,
-				params,
-				dirty_state: DirtyState::UpToDate,
-				data: data.take().expect("Matched chunk pass"),
-			}))
-			.collect();
-		chunks.pass_data(&mut passes);
+		chunks.pass_data(&mut chunk_passes);
 	}
 }
 

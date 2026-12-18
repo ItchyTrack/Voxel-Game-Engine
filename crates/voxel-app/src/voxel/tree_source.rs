@@ -3,9 +3,9 @@ use std::sync::{Arc, OnceLock};
 use bevy::prelude::*;
 use basic_voxel::{BasicVoxel, LodVoxel, downsample_region};
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DirtyState, Request, cancel_range::in_cancel_range, simple::{
+	BileDataSchedule, BileDataSystemSet, CostArgs, DirtyState, ParamId, cancel_range::in_cancel_range, simple::{
 		self,
-		api::{CancelArgs as SimpleCancelArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+		api::{CancelArgs as SimpleCancelArgs, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs},
 		ownership::{api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI}, storage::BileRegisterOwnershipFulfiller},
 	}, streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamId, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
@@ -133,11 +133,16 @@ impl Drop for TreeFinishGuard {
 }
 
 struct TreeStream {
-	request: VoxelRequest,
 	allowed_tick: DirtyState,
 	cancellation: CancellationToken,
 	dirty_state: DirtyState,
 	finished: bool,
+}
+
+struct ChunkActiveState {
+	param_id: ParamId,
+	waiting: SmallVec<[DirtyState; 2]>,
+	delivered: bool,
 }
 
 #[derive(Component)]
@@ -150,14 +155,19 @@ struct TreeSource {
 	sender: Sender<TreeMessage>,
 	receiver: Receiver<TreeMessage>,
 	streams: FxHashMap<StreamId, TreeStream>,
-	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
+	voxel_param_ids: FxHashMap<VoxelRequest, ParamId>,
+	voxel_by_param: FxHashMap<ParamId, (VoxelRequest, SmallVec<[StreamId; 1]>)>,
 	requests: TileIndex<VoxelRequest>,
-	immediate_finishes: Vec<(StreamId, VoxelRequest)>,
+	immediate_finishes: Vec<StreamId>,
+	active_chunks: FxHashMap<(GridId, IVec3), ChunkActiveState>,
+	chunk_by_param: FxHashMap<ParamId, (GridId, IVec3)>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), DirtyState, Option<Arc<Voxels>>)>,
 	pending_mass_transfers: FxHashSet<(GridId, IVec3)>,
 	pending_mass_removals: Vec<(GridId, MassProperties)>,
-	pending_bounds: Vec<(StreamId, SceneNodeId, DirtyState)>,
-	pending_mass: Vec<(StreamId, GridId, DirtyState)>,
+	pending_bounds: Vec<(StreamId, SceneNodeId, ParamId, DirtyState)>,
+	active_mass: FxHashMap<GridId, (ParamId, SmallVec<[(StreamId, DirtyState); 1]>)>,
+	mass_by_param: FxHashMap<ParamId, GridId>,
+	pending_mass: Vec<(StreamId, GridId)>,
 	given_away_mass: MassProperties,
 }
 
@@ -178,13 +188,18 @@ impl TreeSource {
 			sender,
 			receiver,
 			streams: FxHashMap::default(),
-			by_params: FxHashMap::default(),
+			voxel_param_ids: FxHashMap::default(),
+			voxel_by_param: FxHashMap::default(),
 			requests: TileIndex::default(),
 			immediate_finishes: Vec::new(),
+			active_chunks: FxHashMap::default(),
+			chunk_by_param: FxHashMap::default(),
 			immediate_chunk_passes: Vec::new(),
 			pending_mass_transfers: FxHashSet::default(),
 			pending_mass_removals: Vec::new(),
 			pending_bounds: Vec::new(),
+			active_mass: FxHashMap::default(),
+			mass_by_param: FxHashMap::default(),
 			pending_mass: Vec::new(),
 			given_away_mass: MassProperties::ZERO,
 		}
@@ -194,13 +209,17 @@ impl TreeSource {
 
 	fn mark_in_flight_dirty_regions(&mut self, grid: GridId, regions: &[NonZeroRegion], tick: u64) {
 		if !self.is_mine(grid) { return; }
-		let Self { requests, by_params, streams, .. } = self;
+		let Self { requests, voxel_param_ids, voxel_by_param, streams, .. } = self;
 		requests.for_each_overlapping_any(regions, |request| {
-			for stream_id in by_params.get(&request).into_iter().flatten() {
-				if let Some(stream) = streams.get_mut(stream_id)
-					&& !stream.finished
-				{
-					stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
+			if let Some(&param_id) = voxel_param_ids.get(&request)
+				&& let Some((_, stream_list)) = voxel_by_param.get(&param_id)
+			{
+				for stream_id in stream_list {
+					if let Some(stream) = streams.get_mut(stream_id)
+						&& !stream.finished
+					{
+						stream.dirty_state = stream.dirty_state.min(DirtyState::Dirty { tick });
+					}
 				}
 			}
 		});
@@ -212,25 +231,25 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 		let mut added_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 		for req in requests {
 			let stream_id = req.stream_id;
-			let request = &req.request;
-			let params = request.params;
+			let param_id = req.param_id;
+			let params = req.params;
 			if !self.is_mine(params.grid) {
-				self.immediate_finishes.push((stream_id, params));
+				self.immediate_finishes.push(stream_id);
 				continue;
 			}
 			let cancellation = CancellationToken::new();
 			self.streams.insert(stream_id, TreeStream {
-				request: params,
-				allowed_tick: request.allowed_tick,
+				allowed_tick: req.allowed_tick,
 				cancellation: cancellation.clone(),
 				dirty_state: DirtyState::UpToDate,
 				finished: false,
 			});
-			let entry = self.by_params.entry(params).or_default();
+			self.voxel_param_ids.insert(params, param_id);
+			let (_, entry) = self.voxel_by_param.entry(param_id).or_insert_with(|| (params, SmallVec::new()));
 			if entry.is_empty() {
 				added_requests.push(params);
 			}
-			entry.insert(stream_id);
+			entry.push(stream_id);
 
 			let guard = TreeFinishGuard { stream_id, sender: self.sender.clone() };
 			let Some(overlap) = params.area.intersection(self.bounds) else { continue; };
@@ -283,10 +302,10 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, VoxelData>]) {
+	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
 		let mut removed_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
-		for &StreamCancelArgs { params, latest, oldest } in cancels {
-			let Some(streams) = self.by_params.get_mut(params) else { continue };
+		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+			let Some((_, streams)) = self.voxel_by_param.get_mut(&param_id) else { continue };
 			streams.retain(|stream_id| {
 				let cancel = self.streams.get(stream_id).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest));
 				if cancel && let Some(stream) = self.streams.remove(stream_id) {
@@ -295,8 +314,9 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 				!cancel
 			});
 			if streams.is_empty() {
-				self.by_params.remove(params);
-				removed_requests.push(*params);
+				let (params, _) = self.voxel_by_param.remove(&param_id).expect("checked Some");
+				self.voxel_param_ids.remove(&params);
+				removed_requests.push(params);
 			}
 		}
 		if !removed_requests.is_empty() {
@@ -306,17 +326,24 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 }
 
 impl SimpleFulfillerAPI<ChunkData> for TreeSource {
-	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, requests: &[CostArgs<'_, ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| {
-			let (grid, chunk) = request.params;
+			let &(grid, chunk) = request.params;
 			(self.is_mine(grid) && !self.given_chunks.contains(&chunk)).then_some(1.0)
 		}).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<Request<ChunkData>>]) {
+	fn request(&mut self, requests: &mut [Option<RequestArgs<ChunkData>>]) {
 		for request in requests {
-			let Some(request) = request.take() else { continue };
-			let (grid, chunk) = request.params;
+			let Some(RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
+			self.chunk_by_param.insert(param_id, (grid, chunk));
+			let active = self.active_chunks.entry((grid, chunk)).or_insert_with(|| ChunkActiveState {
+				param_id,
+				waiting: SmallVec::new(),
+				delivered: false,
+			});
+			active.param_id = param_id;
+			active.waiting.push(allowed_tick);
 			let voxels = self.is_mine(grid)
 				.then(|| self.chunks.get(ChunkKey(chunk)).cloned().map(Arc::new))
 				.flatten();
@@ -324,9 +351,20 @@ impl SimpleFulfillerAPI<ChunkData> for TreeSource {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[SimpleCancelArgs<'_, ChunkData>]) {
-		for &SimpleCancelArgs { params, latest, oldest } in cancels {
-			self.immediate_chunk_passes.retain(|(pending, dirty_state, _)| *pending != *params || !in_cancel_range(*dirty_state, latest, oldest));
+	fn cancel(&mut self, cancels: &[SimpleCancelArgs]) {
+		for &SimpleCancelArgs { param_id, latest, oldest } in cancels {
+			let Some(&key) = self.chunk_by_param.get(&param_id) else { continue };
+			self.immediate_chunk_passes.retain(|&(pending, dirty_state, _)| pending != key || !in_cancel_range(dirty_state, latest, oldest));
+			if let Some(active) = self.active_chunks.get_mut(&key) {
+				active.waiting.retain(|&mut allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
+				if latest == DirtyState::UpToDate && oldest.is_none() {
+					active.delivered = false;
+				}
+				if !active.delivered && active.waiting.is_empty() {
+					self.active_chunks.remove(&key);
+					self.chunk_by_param.remove(&param_id);
+				}
+			}
 		}
 	}
 }
@@ -358,13 +396,13 @@ impl OwnershipFulfillerAPI<ChunkData> for TreeSource {
 impl gather::ProducingNodeAPI<NodeBoundsParts> for TreeSource {
 	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
 		for req in requests {
-			self.pending_bounds.push((req.stream_id, req.request.params, req.request.allowed_tick));
+			self.pending_bounds.push((req.stream_id, req.params, req.param_id, req.allowed_tick));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, NodeBoundsParts>]) {
-		for &StreamCancelArgs { params: id, latest, oldest } in cancels {
-			self.pending_bounds.retain(|&(_, pending_id, allowed_tick)| pending_id != *id || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
+		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+			self.pending_bounds.retain(|&(_, _, pending_param_id, allowed_tick)| pending_param_id != param_id || !in_cancel_range(allowed_tick, latest, oldest));
 		}
 	}
 }
@@ -372,13 +410,30 @@ impl gather::ProducingNodeAPI<NodeBoundsParts> for TreeSource {
 impl gather::ProducingNodeAPI<GridMassParts> for TreeSource {
 	fn request(&mut self, requests: &[StreamRequestArgs<GridMassParts>]) {
 		for req in requests {
-			self.pending_mass.push((req.stream_id, req.request.params, req.request.allowed_tick));
+			self.mass_by_param.insert(req.param_id, req.params);
+			self.active_mass.entry(req.params)
+				.or_insert_with(|| (req.param_id, SmallVec::new()))
+				.1.push((req.stream_id, req.allowed_tick));
+			self.pending_mass.push((req.stream_id, req.params));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs<'_, GridMassParts>]) {
-		for &StreamCancelArgs { params: grid, latest, oldest } in cancels {
-			self.pending_mass.retain(|&(_, pending_grid, allowed_tick)| pending_grid != *grid || !in_cancel_range(allowed_tick, latest, oldest));
+	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
+		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+			let Some(&grid) = self.mass_by_param.get(&param_id) else { continue };
+			if let Some((_, streams)) = self.active_mass.get_mut(&grid) {
+				streams.retain(|&mut (stream_id, allowed_tick)| {
+					let cancel = in_cancel_range(allowed_tick, latest, oldest);
+					if cancel {
+						self.pending_mass.retain(|&(pending_stream, _)| pending_stream != stream_id);
+					}
+					!cancel
+				});
+				if streams.is_empty() {
+					self.active_mass.remove(&grid);
+					self.mass_by_param.remove(&param_id);
+				}
+			}
 		}
 	}
 }
@@ -391,13 +446,16 @@ fn dirty_tree_source(
 	let mass_tick = mass.current_tick();
 	let pending = std::mem::take(&mut node.pending_mass_removals);
 	if pending.is_empty() { return; }
-	let mass_dirties: SmallVec<[(GridId, MassDelta); 8]> = pending.into_iter()
-		.filter(|(grid, _)| node.is_mine(*grid))
-		.map(|(grid, removed)| (grid, MassDelta { removed, ..default() }))
+	let mass_dirties: SmallVec<[(ParamId, MassDelta); 8]> = pending.into_iter()
+		.filter_map(|(grid, removed)| {
+			if !node.is_mine(grid) { return None; }
+			let &(param_id, _) = node.active_mass.get(&grid)?;
+			Some((param_id, MassDelta { removed, ..default() }))
+		})
 		.collect();
 	if !mass_dirties.is_empty() {
 		let dirtied: SmallVec<[StreamDirtyDataArgs<'_, GridMassParts>; 8]> = mass_dirties.iter()
-			.map(|(grid, delta)| StreamDirtyDataArgs { params: grid, last_clean_tick: mass_tick, diff: Some(delta) })
+			.map(|(param_id, delta)| StreamDirtyDataArgs { param_id: *param_id, last_clean_tick: mass_tick, diff: Some(delta) })
 			.collect();
 		mass.mark_dirty(&dirtied);
 	}
@@ -416,60 +474,55 @@ fn pass_tree_data(
 	let node = &mut *node;
 	let pending_bounds = std::mem::take(&mut node.pending_bounds);
 	if !pending_bounds.is_empty() {
-		let mut bound_pushes: SmallVec<[(StreamId, SceneNodeId, NonZeroRegion); 8]> = SmallVec::new();
-		for &(stream_id, node_id, _) in &pending_bounds {
+		let mut pushes: SmallVec<[Option<GatherPushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
+		for &(stream_id, node_id, _, _) in &pending_bounds {
 			if scene_nodes.entity(node_id).is_some_and(|grid| node.is_mine(grid)) {
-				bound_pushes.push((stream_id, node_id, node.bounds));
+				pushes.push(Some(GatherPushArgs {
+					source_entity: entity,
+					stream_id,
+					dirty_state: DirtyState::UpToDate,
+					data: node.bounds,
+				}));
 			}
 		}
-		if !bound_pushes.is_empty() {
-			let mut pushes: SmallVec<[Option<GatherPushArgs<'_, NodeBoundsParts>>; 8]> = bound_pushes.iter()
-				.map(|(stream_id, node_id, data)| Some(GatherPushArgs {
-					source_entity: entity,
-					stream_id: *stream_id,
-					params: node_id,
-					dirty_state: DirtyState::UpToDate,
-					data: *data,
-				}))
-				.collect();
+		if !pushes.is_empty() {
 			bounds.push(&mut pushes);
 		}
-		let finishes: SmallVec<[GatherFinishArgs<'_, NodeBoundsParts>; 8]> = pending_bounds.iter()
-			.map(|(stream_id, node_id, _)| GatherFinishArgs { source_entity: entity, stream_id: *stream_id, params: node_id })
+		let finishes: SmallVec<[GatherFinishArgs; 8]> = pending_bounds.iter()
+			.map(|&(stream_id, _, _, _)| GatherFinishArgs { source_entity: entity, stream_id })
 			.collect();
 		bounds.finish(&finishes);
 	}
 
 	let pending_mass = std::mem::take(&mut node.pending_mass);
 	if !pending_mass.is_empty() {
-		let mut mass_pushes: SmallVec<[(StreamId, GridId, MassPart); 8]> = SmallVec::new();
-		for &(stream_id, grid, _) in &pending_mass {
+		let mut pushes: SmallVec<[Option<GatherPushArgs<GridMassParts>>; 8]> = SmallVec::new();
+		for &(stream_id, grid) in &pending_mass {
 			if node.is_mine(grid) {
 				let properties = node.mass.replaced([(node.given_away_mass, MassProperties::ZERO)]);
-				mass_pushes.push((stream_id, grid, MassPart { properties, error: MassError::ZERO }));
+				pushes.push(Some(GatherPushArgs {
+					source_entity: entity,
+					stream_id,
+					dirty_state: DirtyState::UpToDate,
+					data: MassPart { properties, error: MassError::ZERO },
+				}));
 			}
 		}
-		if !mass_pushes.is_empty() {
-			let mut pushes: SmallVec<[Option<GatherPushArgs<'_, GridMassParts>>; 8]> = mass_pushes.iter()
-				.map(|(stream_id, grid, part)| Some(GatherPushArgs {
-					source_entity: entity,
-					stream_id: *stream_id,
-					params: grid,
-					dirty_state: DirtyState::UpToDate,
-					data: *part,
-				}))
-				.collect();
+		if !pushes.is_empty() {
 			mass.push(&mut pushes);
 		}
-		let finishes: SmallVec<[GatherFinishArgs<'_, GridMassParts>; 8]> = pending_mass.iter()
-			.map(|(stream_id, grid, _)| GatherFinishArgs { source_entity: entity, stream_id: *stream_id, params: grid })
+		let finishes: SmallVec<[GatherFinishArgs; 8]> = pending_mass.iter()
+			.map(|&(stream_id, _)| GatherFinishArgs { source_entity: entity, stream_id })
 			.collect();
 		mass.finish(&finishes);
 	}
 
-	let mut voxel_pushes: SmallVec<[(StreamId, VoxelRequest, DirtyState, Option<Arc<VoxelRegionResult>>); 8]> = SmallVec::new();
-	let mut voxel_finishes = std::mem::take(&mut node.immediate_finishes);
-	let mut chunk_passes: SmallVec<[((GridId, IVec3), DirtyState, Option<Option<Arc<Voxels>>>); 8]> = SmallVec::new();
+	let mut voxel_pushes: SmallVec<[Option<GatherPushArgs<VoxelData>>; 8]> = SmallVec::new();
+	let mut voxel_finishes: SmallVec<[GatherFinishArgs; 8]> = std::mem::take(&mut node.immediate_finishes)
+		.into_iter()
+		.map(|stream_id| GatherFinishArgs { source_entity: entity, stream_id })
+		.collect();
+	let mut chunk_passes: SmallVec<[Option<StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
 	for (params, dirty_state, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		if node.pending_mass_transfers.remove(&params)
 			&& let Some(voxels) = &data
@@ -478,49 +531,42 @@ fn pass_tree_data(
 			node.given_away_mass = node.given_away_mass.add(removed);
 			node.pending_mass_removals.push((params.0, removed));
 		}
-		chunk_passes.push((params, dirty_state, Some(data)));
+		let Some(active) = node.active_chunks.get_mut(&params) else { continue };
+		active.delivered = true;
+		active.waiting.retain(|&mut w| w > dirty_state);
+		chunk_passes.push(Some(StoragePassDataArgs {
+			fulfiller: entity,
+			param_id: active.param_id,
+			dirty_state,
+			data,
+		}));
 	}
 	for message in node.receiver.try_iter() {
 		match message {
 			TreeMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxel_pushes.push((stream_id, stream.request, stream.dirty_state, Some(Arc::new(result))));
+				voxel_pushes.push(Some(GatherPushArgs {
+					source_entity: entity,
+					stream_id,
+					dirty_state: stream.dirty_state,
+					data: Arc::new(result),
+				}));
 			}
 			TreeMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxel_finishes.push((stream_id, stream.request));
+				voxel_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
 			}
 		}
 	}
 	if !voxel_pushes.is_empty() {
-		let mut pushes: SmallVec<[Option<GatherPushArgs<'_, VoxelData>>; 8]> = voxel_pushes.iter_mut()
-			.map(|(stream_id, params, dirty_state, data)| Some(GatherPushArgs {
-				source_entity: entity,
-				stream_id: *stream_id,
-				params,
-				dirty_state: *dirty_state,
-				data: data.take().expect("Matched voxel push"),
-			}))
-			.collect();
-		voxels.push(&mut pushes);
+		voxels.push(&mut voxel_pushes);
 	}
 	if !voxel_finishes.is_empty() {
-		let finishes: SmallVec<[GatherFinishArgs<'_, VoxelData>; 8]> = voxel_finishes.iter()
-			.map(|(stream_id, params)| GatherFinishArgs { source_entity: entity, stream_id: *stream_id, params })
-			.collect();
-		voxels.finish(&finishes);
+		voxels.finish(&voxel_finishes);
 	}
 	if !chunk_passes.is_empty() {
-		let mut passes: SmallVec<[Option<StoragePassDataArgs<'_, ChunkData>>; 8]> = chunk_passes.iter_mut()
-			.map(|(params, dirty_state, data)| Some(StoragePassDataArgs {
-				fulfiller: entity,
-				params,
-				dirty_state: *dirty_state,
-				data: data.take().expect("Matched chunk pass"),
-			}))
-			.collect();
-		chunks.pass_data(&mut passes);
+		chunks.pass_data(&mut chunk_passes);
 	}
 }
 

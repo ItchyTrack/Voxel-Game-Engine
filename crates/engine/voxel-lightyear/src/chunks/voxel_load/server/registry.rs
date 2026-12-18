@@ -83,22 +83,22 @@ pub(crate) struct ServerVoxelLoadNode {
 }
 
 impl SimpleRequesterAPI<VoxelData> for ServerVoxelLoadNode {
-	fn push(&mut self, pushes: &mut [Option<PushArgs<'_, VoxelData>>]) {
+	fn push(&mut self, pushes: &mut [Option<PushArgs<VoxelData>>]) {
 		for push in pushes {
-			let Some(PushArgs { stream_id, params, dirty_state, data }) = push.take() else { continue };
-			self.voxels.push_data(stream_id, params, dirty_state, data);
+			let Some(PushArgs { stream_id, param_id, dirty_state, data }) = push.take() else { continue };
+			self.voxels.push_data(stream_id, param_id, dirty_state, data);
 		}
 	}
 
-	fn finish(&mut self, finishes: &[FinishArgs<'_, VoxelData>]) {
+	fn finish(&mut self, finishes: &[FinishArgs]) {
 		for finish in finishes {
-			self.voxels.finish_data(finish.stream_id, finish.params);
+			self.voxels.finish_data(finish.stream_id, finish.param_id);
 		}
 	}
 
 	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, VoxelData>]) {
 		for dirty in dirtied {
-			self.voxels.dirty_data(dirty.params, dirty.diff);
+			self.voxels.dirty_data(dirty.param_id, dirty.diff);
 		}
 	}
 }

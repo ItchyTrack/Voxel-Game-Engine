@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 use bile_components::ComponentData;
 use bile_data::{
-	DataType, DirtyState, Request,
-	simple::api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+	CostArgs, DataType, DirtyState, ParamId,
+	simple::api::{CancelArgs, DataDirtier, DataPasser, DirtyDataArgs, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs},
 	streaming::api::{DirtyDataArgs as StreamDirtyDataArgs, FinishArgs, PushArgs, Requester, SimpleRequesterAPI},
 };
 use smallvec::SmallVec;
@@ -84,50 +84,55 @@ impl ComponentData for GridMass {
 #[derive(Component, Default)]
 pub struct GridMassNode {
 	gatherer: StreamGatherer<GridMassParts>,
+	param_ids: HashMap<GridId, ParamId>,
+	by_param: HashMap<ParamId, GridId>,
 	requested: Vec<GridId>,
-	cancelled: Vec<GridId>,
+	cancelled: Vec<ParamId>,
 	masses: HashMap<GridId, GridMassProperties>,
-	dirtied: Vec<GridId>,
+	dirtied: Vec<ParamId>,
 }
 
 impl SimpleFulfillerAPI<GridMass> for GridMassNode {
-	fn cost(&self, requests: &[Request<GridMass>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, requests: &[CostArgs<'_, GridMass>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, requests: &mut [Option<Request<GridMass>>]) {
+	fn request(&mut self, requests: &mut [Option<RequestArgs<GridMass>>]) {
 		for request in requests {
-			let Some(request) = request.take() else { continue };
-			self.requested.push(request.params);
+			let Some(RequestArgs { param_id, params, .. }) = request.take() else { continue };
+			self.param_ids.insert(params, param_id);
+			self.by_param.insert(param_id, params);
+			self.requested.push(params);
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[CancelArgs<'_, GridMass>]) {
+	fn cancel(&mut self, cancels: &[CancelArgs]) {
 		for cancel in cancels {
 			// It only passes up to date mass, so it stops when everything is cancelled
 			if cancel.latest != DirtyState::UpToDate || cancel.oldest.is_some() { continue; }
-			self.cancelled.push(*cancel.params);
+			self.dirtied.retain(|&id| id != cancel.param_id);
+			self.cancelled.push(cancel.param_id);
 		}
 	}
 }
 
 impl SimpleRequesterAPI<GridMassParts> for GridMassNode {
-	fn push(&mut self, pushes: &mut [Option<PushArgs<'_, GridMassParts>>]) {
+	fn push(&mut self, pushes: &mut [Option<PushArgs<GridMassParts>>]) {
 		for push in pushes {
-			let Some(PushArgs { stream_id, params: grid, dirty_state, data: part }) = push.take() else { continue };
-			self.gatherer.push_data(stream_id, grid, dirty_state, part);
+			let Some(PushArgs { stream_id, param_id, dirty_state, data: part }) = push.take() else { continue };
+			self.gatherer.push_data(stream_id, param_id, dirty_state, part);
 		}
 	}
 
-	fn finish(&mut self, finishes: &[FinishArgs<'_, GridMassParts>]) {
+	fn finish(&mut self, finishes: &[FinishArgs]) {
 		for finish in finishes {
-			self.gatherer.finish_data(finish.stream_id, finish.params);
+			self.gatherer.finish_data(finish.stream_id, finish.param_id);
 		}
 	}
 
 	fn dirty_data(&mut self, dirtied: &[StreamDirtyDataArgs<'_, GridMassParts>]) {
 		for dirty in dirtied {
-			self.gatherer.dirty_data(dirty.params, dirty.diff);
+			self.gatherer.dirty_data(dirty.param_id, dirty.diff);
 		}
 	}
 }
@@ -141,18 +146,28 @@ pub(crate) fn update_grid_masses(
 	let node = node.into_inner();
 	let cancelled = std::mem::take(&mut node.cancelled);
 	if !cancelled.is_empty() {
-		let cancel_refs: SmallVec<[&GridId; 8]> = cancelled.iter().collect();
-		node.gatherer.cancel(&mut requester, entity, &cancel_refs);
-		for grid in &cancelled {
-			node.masses.remove(grid);
+		let mut cancel_grids: SmallVec<[GridId; 8]> = SmallVec::new();
+		for param_id in cancelled {
+			let Some(grid) = node.by_param.remove(&param_id) else { continue };
+			if node.param_ids.get(&grid) == Some(&param_id) {
+				node.param_ids.remove(&grid);
+			}
+			node.masses.remove(&grid);
+			cancel_grids.push(grid);
+		}
+		if !cancel_grids.is_empty() {
+			let cancel_refs: SmallVec<[&GridId; 8]> = cancel_grids.iter().collect();
+			node.gatherer.cancel(&mut requester, entity, &cancel_refs);
 		}
 	}
 
-	let mut to_pass: SmallVec<[(GridId, Option<GridMassProperties>); 8]> = SmallVec::new();
+	let mut to_pass: SmallVec<[(ParamId, Option<GridMassProperties>); 8]> = SmallVec::new();
 	let mut to_request: SmallVec<[GridId; 8]> = SmallVec::new();
 	for grid in std::mem::take(&mut node.requested) {
 		match node.masses.get(&grid) {
-			Some(mass) => to_pass.push((grid, Some(*mass))),
+			Some(mass) => if let Some(&param_id) = node.param_ids.get(&grid) {
+				to_pass.push((param_id, Some(*mass)));
+			},
 			None => to_request.push(grid),
 		}
 	}
@@ -166,17 +181,23 @@ pub(crate) fn update_grid_masses(
 			Gathered::Complete(grid, parts) => {
 				let mass = GridMassProperties::from_parts(&parts);
 				node.masses.insert(grid, mass);
-				to_pass.push((grid, Some(mass)));
+				if let Some(&param_id) = node.param_ids.get(&grid) {
+					to_pass.push((param_id, Some(mass)));
+				}
 			}
 			Gathered::Dirty(grid, Some(delta)) => {
 				let Some(mass) = node.masses.get_mut(&grid) else { continue };
 				mass.apply(&delta);
-				node.dirtied.push(grid);
+				if let Some(&param_id) = node.param_ids.get(&grid) {
+					node.dirtied.push(param_id);
+				}
 			}
 			Gathered::Dirty(grid, None) => {
 				node.masses.remove(&grid);
 				to_restart.push(grid);
-				node.dirtied.push(grid);
+				if let Some(&param_id) = node.param_ids.get(&grid) {
+					node.dirtied.push(param_id);
+				}
 			}
 		}
 	}
@@ -185,12 +206,12 @@ pub(crate) fn update_grid_masses(
 		node.gatherer.restart(&mut requester, entity, &restart_refs);
 	}
 	if !to_pass.is_empty() {
-		let mut passes: SmallVec<[Option<StoragePassDataArgs<'_, GridMass>>; 8]> = to_pass.iter()
-			.map(|(grid, mass)| Some(StoragePassDataArgs {
+		let mut passes: SmallVec<[Option<StoragePassDataArgs<GridMass>>; 8]> = to_pass.iter()
+			.map(|&(param_id, mass)| Some(StoragePassDataArgs {
 				fulfiller: entity,
-				params: grid,
+				param_id,
 				dirty_state: DirtyState::UpToDate,
-				data: *mass,
+				data: mass,
 			}))
 			.collect();
 		passer.pass_data(&mut passes);
@@ -201,9 +222,9 @@ pub(crate) fn dirty_grid_masses(node: Single<&mut GridMassNode>, mut dirtier: Da
 	let mut node = node.into_inner();
 	if node.dirtied.is_empty() { return; }
 	let tick = dirtier.current_tick();
-	let dirtied_grids = std::mem::take(&mut node.dirtied);
-	let dirtied: SmallVec<[DirtyDataArgs<'_, GridMass>; 8]> = dirtied_grids.iter()
-		.map(|grid| DirtyDataArgs { params: grid, last_clean_tick: tick, diff: None })
+	let dirtied_ids = std::mem::take(&mut node.dirtied);
+	let dirtied: SmallVec<[DirtyDataArgs<'_, GridMass>; 8]> = dirtied_ids.iter()
+		.map(|&param_id| DirtyDataArgs { param_id, last_clean_tick: tick, diff: None })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }

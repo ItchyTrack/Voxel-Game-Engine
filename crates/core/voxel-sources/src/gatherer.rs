@@ -1,11 +1,12 @@
 use bevy::prelude::*;
 use bile_data::{
-	DataType, DirtyState, Request,
-	streaming::api::{CancelArgs, Requester, StreamId},
+	DataType, DirtyState, ParamId,
+	streaming::api::{CancelArgs, Requester, StorageRequestArgs, StreamId},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 struct Gathering<DT: DataType> {
+	params: DT::Params,
 	stream: StreamId,
 	parts: Vec<DT::Data>,
 	stale: bool,
@@ -14,8 +15,8 @@ struct Gathering<DT: DataType> {
 }
 
 impl<DT: DataType> Gathering<DT> {
-	fn new(stream: StreamId) -> Self {
-		Self { stream, parts: Vec::new(), stale: false, finished: false, delivered: false }
+	fn new(params: DT::Params, stream: StreamId) -> Self {
+		Self { params, stream, parts: Vec::new(), stale: false, finished: false, delivered: false }
 	}
 }
 
@@ -29,15 +30,17 @@ pub enum Gathered<DT: DataType> {
 /// Collects the parts of streamed requests for a consuming node. Data that is stale before it was delivered is
 /// requested again, so only up to date data is delivered.
 pub struct StreamGatherer<DT: DataType> {
-	gathering: FxHashMap<DT::Params, Gathering<DT>>,
-	finished: Vec<DT::Params>,
-	dirtied: Vec<(DT::Params, Option<DT::Diff>)>,
+	param_ids: FxHashMap<DT::Params, ParamId>,
+	gathering: FxHashMap<ParamId, Gathering<DT>>,
+	finished: Vec<ParamId>,
+	dirtied: Vec<(ParamId, Option<DT::Diff>)>,
 	restarts_stale: bool,
 }
 
 impl<DT: DataType> Default for StreamGatherer<DT> {
 	fn default() -> Self {
 		Self {
+			param_ids: FxHashMap::default(),
 			gathering: FxHashMap::default(),
 			finished: Vec::new(),
 			dirtied: Vec::new(),
@@ -50,24 +53,24 @@ impl<DT: DataType> StreamGatherer<DT> {
 	/// Delivers stale data instead of requesting it again, for a node that wants the data of the moment it requested it.
 	pub fn keeping_stale() -> Self { Self { restarts_stale: false, ..Default::default() } }
 
-	pub fn is_requested(&self, params: &DT::Params) -> bool { self.gathering.contains_key(params) }
+	pub fn is_requested(&self, params: &DT::Params) -> bool { self.param_ids.contains_key(params) }
 
-	pub fn requested(&self) -> impl Iterator<Item = &DT::Params> { self.gathering.keys() }
+	pub fn requested(&self) -> impl Iterator<Item = &DT::Params> { self.param_ids.keys() }
 
 	/// Requests the data unless it already is, or again if it was delivered already.
 	pub fn request_fresh(&mut self, requester: &mut Requester<DT>, node: Entity, params: &[DT::Params]) {
-		let mut cancelled: Vec<DT::Params> = Vec::new();
+		let mut cancel_args: Vec<CancelArgs> = Vec::new();
 		let mut to_request: Vec<DT::Params> = Vec::new();
 		let mut seen: FxHashSet<DT::Params> = FxHashSet::default();
 		for item in params {
-			match self.gathering.get(item) {
-				Some(gathering) if gathering.delivered => {
-					if self.gathering.remove(item).is_some() {
-						self.finished.retain(|finished| finished != item);
-						seen.insert(item.clone());
-						cancelled.push(item.clone());
-						to_request.push(item.clone());
-					}
+			match self.param_ids.get(item).copied() {
+				Some(param_id) if self.gathering.get(&param_id).is_some_and(|g| g.delivered) => {
+					self.param_ids.remove(item);
+					self.gathering.remove(&param_id);
+					self.finished.retain(|&finished| finished != param_id);
+					seen.insert(item.clone());
+					cancel_args.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
+					to_request.push(item.clone());
 				}
 				Some(_) => {}
 				None => {
@@ -77,19 +80,19 @@ impl<DT: DataType> StreamGatherer<DT> {
 				}
 			}
 		}
-		if !cancelled.is_empty() {
-			let cancel_args: Vec<CancelArgs<'_, DT>> = cancelled.iter()
-				.map(|p| CancelArgs { params: p, latest: DirtyState::UpToDate, oldest: None })
-				.collect();
+		if !cancel_args.is_empty() {
 			requester.cancel(node, &cancel_args);
 		}
 		if !to_request.is_empty() {
-			let reqs: Vec<Request<DT>> = to_request.iter()
-				.map(|p| Request::new(p.clone(), DirtyState::UpToDate))
-				.collect();
-			let streams = requester.request(node, &reqs);
-			for (item, stream) in to_request.into_iter().zip(streams) {
-				self.gathering.insert(item, Gathering::new(stream));
+			let streams = {
+				let reqs: Vec<StorageRequestArgs<'_, DT>> = to_request.iter()
+					.map(|p| StorageRequestArgs { params: p, allowed_tick: DirtyState::UpToDate })
+					.collect();
+				requester.request(node, &reqs)
+			};
+			for (item, (stream, param_id)) in to_request.into_iter().zip(streams) {
+				self.param_ids.insert(item.clone(), param_id);
+				self.gathering.insert(param_id, Gathering::new(item, stream));
 			}
 		}
 	}
@@ -99,77 +102,82 @@ impl<DT: DataType> StreamGatherer<DT> {
 		let mut to_request: Vec<DT::Params> = Vec::new();
 		let mut seen: FxHashSet<DT::Params> = FxHashSet::default();
 		for item in params {
-			if !self.gathering.contains_key(item) && seen.insert(item.clone()) {
+			if !self.param_ids.contains_key(item) && seen.insert(item.clone()) {
 				to_request.push(item.clone());
 			}
 		}
 		if to_request.is_empty() { return; }
-		let reqs: Vec<Request<DT>> = to_request.iter()
-			.map(|p| Request::new(p.clone(), DirtyState::UpToDate))
-			.collect();
-		let streams = requester.request(node, &reqs);
-		for (item, stream) in to_request.into_iter().zip(streams) {
-			self.gathering.insert(item, Gathering::new(stream));
+		let streams = {
+			let reqs: Vec<StorageRequestArgs<'_, DT>> = to_request.iter()
+				.map(|p| StorageRequestArgs { params: p, allowed_tick: DirtyState::UpToDate })
+				.collect();
+			requester.request(node, &reqs)
+		};
+		for (item, (stream, param_id)) in to_request.into_iter().zip(streams) {
+			self.param_ids.insert(item.clone(), param_id);
+			self.gathering.insert(param_id, Gathering::new(item, stream));
 		}
 	}
 
 	pub fn cancel(&mut self, requester: &mut Requester<DT>, node: Entity, params: &[&DT::Params]) {
-		let mut cancelled: Vec<&DT::Params> = Vec::new();
+		let mut cancel_args: Vec<CancelArgs> = Vec::new();
 		for &item in params {
-			if self.gathering.remove(item).is_some() {
-				self.dirtied.retain(|(dirtied, _)| dirtied != item);
-				self.finished.retain(|finished| finished != item);
-				cancelled.push(item);
+			if let Some(param_id) = self.param_ids.remove(item) {
+				self.gathering.remove(&param_id);
+				self.dirtied.retain(|&(id, _)| id != param_id);
+				self.finished.retain(|&id| id != param_id);
+				cancel_args.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
 			}
 		}
-		if cancelled.is_empty() { return; }
-		let cancel_args: Vec<CancelArgs<'_, DT>> = cancelled.into_iter()
-			.map(|p| CancelArgs { params: p, latest: DirtyState::UpToDate, oldest: None })
-			.collect();
-		requester.cancel(node, &cancel_args);
+		if !cancel_args.is_empty() {
+			requester.cancel(node, &cancel_args);
+		}
 	}
 
 	/// Requests the data again, it is delivered once more.
 	pub fn restart(&mut self, requester: &mut Requester<DT>, node: Entity, params: &[&DT::Params]) {
+		let mut cancel_args: Vec<CancelArgs> = Vec::new();
 		let mut restarted: Vec<DT::Params> = Vec::new();
 		for &item in params {
-			if self.gathering.remove(item).is_some() {
-				self.finished.retain(|finished| finished != item);
+			if let Some(param_id) = self.param_ids.remove(item) {
+				self.gathering.remove(&param_id);
+				self.finished.retain(|&id| id != param_id);
+				cancel_args.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
 				restarted.push(item.clone());
 			}
 		}
 		if restarted.is_empty() { return; }
-		let cancel_args: Vec<CancelArgs<'_, DT>> = restarted.iter()
-			.map(|p| CancelArgs { params: p, latest: DirtyState::UpToDate, oldest: None })
-			.collect();
 		requester.cancel(node, &cancel_args);
-		let reqs: Vec<Request<DT>> = restarted.iter()
-			.map(|p| Request::new(p.clone(), DirtyState::UpToDate))
-			.collect();
-		let streams = requester.request(node, &reqs);
-		for (item, stream) in restarted.into_iter().zip(streams) {
-			self.gathering.insert(item, Gathering::new(stream));
+		let streams = {
+			let reqs: Vec<StorageRequestArgs<'_, DT>> = restarted.iter()
+				.map(|p| StorageRequestArgs { params: p, allowed_tick: DirtyState::UpToDate })
+				.collect();
+			requester.request(node, &reqs)
+		};
+		for (item, (stream, param_id)) in restarted.into_iter().zip(streams) {
+			self.param_ids.insert(item.clone(), param_id);
+			self.gathering.insert(param_id, Gathering::new(item, stream));
 		}
 	}
 
 	// ============================ From the consuming node API ============================
 
-	pub fn push_data(&mut self, stream: StreamId, params: &DT::Params, dirty_state: DirtyState, data: DT::Data) {
-		let Some(gathering) = self.gathering.get_mut(params).filter(|gathering| gathering.stream == stream && !gathering.finished) else { return };
+	pub fn push_data(&mut self, stream: StreamId, param_id: ParamId, dirty_state: DirtyState, data: DT::Data) {
+		let Some(gathering) = self.gathering.get_mut(&param_id).filter(|gathering| gathering.stream == stream && !gathering.finished) else { return };
 		gathering.stale |= dirty_state != DirtyState::UpToDate;
 		gathering.parts.push(data);
 	}
 
-	pub fn finish_data(&mut self, stream: StreamId, params: &DT::Params) {
-		let Some(gathering) = self.gathering.get_mut(params).filter(|gathering| gathering.stream == stream && !gathering.finished) else { return };
+	pub fn finish_data(&mut self, stream: StreamId, param_id: ParamId) {
+		let Some(gathering) = self.gathering.get_mut(&param_id).filter(|gathering| gathering.stream == stream && !gathering.finished) else { return };
 		gathering.finished = true;
-		self.finished.push(params.clone());
+		self.finished.push(param_id);
 	}
 
-	pub fn dirty_data(&mut self, params: &DT::Params, diff: Option<&DT::Diff>) {
-		let Some(gathering) = self.gathering.get_mut(params) else { return };
+	pub fn dirty_data(&mut self, param_id: ParamId, diff: Option<&DT::Diff>) {
+		let Some(gathering) = self.gathering.get_mut(&param_id) else { return };
 		if gathering.delivered {
-			self.dirtied.push((params.clone(), diff.cloned()));
+			self.dirtied.push((param_id, diff.cloned()));
 		} else {
 			gathering.stale = true;
 		}
@@ -179,17 +187,22 @@ impl<DT: DataType> StreamGatherer<DT> {
 
 	/// Requests stale data again and returns what is ready.
 	pub fn update(&mut self, requester: &mut Requester<DT>, node: Entity) -> Vec<Gathered<DT>> {
-		let mut gathered: Vec<_> = self.dirtied.drain(..).map(|(params, diff)| Gathered::Dirty(params, diff)).collect();
+		let mut gathered = Vec::with_capacity(self.dirtied.len());
+		for (param_id, diff) in self.dirtied.drain(..) {
+			if let Some(gathering) = self.gathering.get(&param_id) {
+				gathered.push(Gathered::Dirty(gathering.params.clone(), diff));
+			}
+		}
 		let mut stale = Vec::new();
-		for params in std::mem::take(&mut self.finished) {
-			let Some(gathering) = self.gathering.get_mut(&params) else { continue };
+		for param_id in std::mem::take(&mut self.finished) {
+			let Some(gathering) = self.gathering.get_mut(&param_id) else { continue };
 			if !gathering.finished || gathering.delivered { continue; }
 			if gathering.stale && self.restarts_stale {
-				stale.push(params);
+				stale.push(gathering.params.clone());
 				continue;
 			}
 			gathering.delivered = true;
-			gathered.push(Gathered::Complete(params, std::mem::take(&mut gathering.parts)));
+			gathered.push(Gathered::Complete(gathering.params.clone(), std::mem::take(&mut gathering.parts)));
 		}
 		if !stale.is_empty() {
 			let stale_refs: Vec<&DT::Params> = stale.iter().collect();

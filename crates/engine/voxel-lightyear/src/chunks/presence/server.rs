@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bevy::log::warn;
 use bevy::prelude::*;
 use bile_data::{
-	DirtyState, Request,
-	simple::api::{CancelArgs, DirtyDataArgs, PassDataArgs, Requester, SimpleRequesterAPI},
+	DirtyState, ParamId,
+	simple::api::{CancelArgs, DirtyDataArgs, PassDataArgs, Requester, SimpleRequesterAPI, StorageRequestArgs},
 };
 use bile_scene::{NodeBounds, NodeBoundsData, SceneNodeId, SceneNodeIndex};
 use lightyear::prelude::{EventSender, NetworkingMetadata, PeerId, RemoteEvent};
@@ -35,13 +35,13 @@ impl OutgoingPresenceMessage {
 /// Consumes [`NodeBoundsData`] on behalf of remote clients.
 #[derive(Component, Default)]
 pub(super) struct ServerPresenceNode {
-	ready: Vec<(SceneNodeId, Option<NodeBounds>)>,
+	ready: Vec<(ParamId, Option<NodeBounds>)>,
 }
 
 impl SimpleRequesterAPI<NodeBoundsData> for ServerPresenceNode {
 	fn pass_data(&mut self, passed: &[PassDataArgs<'_, NodeBoundsData>]) {
 		for pass in passed {
-			self.ready.push((*pass.params, *pass.data));
+			self.ready.push((pass.param_id, *pass.data));
 		}
 	}
 
@@ -59,6 +59,8 @@ pub(super) struct PendingPresenceLoads {
 	incoming: Vec<IncomingPresenceMessage>,
 	owners_by_node: HashMap<SceneNodeId, HashSet<PresenceOwner>>,
 	by_owner: HashMap<PresenceOwner, SceneNodeId>,
+	param_ids: HashMap<SceneNodeId, ParamId>,
+	by_param: HashMap<ParamId, SceneNodeId>,
 	cancelled: HashSet<PresenceOwner>,
 	outgoing: VecDeque<OutgoingPresenceMessage>,
 }
@@ -112,16 +114,16 @@ impl PendingPresenceLoads {
 			.filter(|owner| !connected(owner.peer))
 			.copied()
 			.collect();
-		let mut to_cancel = Vec::new();
+		let mut cancels = Vec::new();
 		for owner in disconnected {
-			if let Some(node) = self.remove_owner_internal(owner) {
-				to_cancel.push(node);
+			if let Some(node) = self.remove_owner_internal(owner)
+				&& let Some(param_id) = self.param_ids.remove(&node)
+			{
+				self.by_param.remove(&param_id);
+				cancels.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
 			}
 		}
-		if !to_cancel.is_empty() {
-			let cancels: Vec<_> = to_cancel.iter()
-				.map(|node| CancelArgs { params: node, latest: DirtyState::UpToDate, oldest: None })
-				.collect();
+		if !cancels.is_empty() {
 			requester.cancel(entity, &cancels);
 		}
 		self.cancelled.retain(|owner| connected(owner.peer));
@@ -199,34 +201,48 @@ pub(super) fn update_presence(
 		}
 	}
 	// Only cancel nodes that were not immediately re-requested in the same batch; still-unowned ones are checked cleanly.
-	let to_cancel: Vec<_> = cancelled_nodes.into_iter()
-		.filter(|id| !pending.owners_by_node.contains_key(id))
-		.collect();
-	if !to_cancel.is_empty() {
-		let cancels: Vec<_> = to_cancel.iter()
-			.map(|id| CancelArgs { params: id, latest: DirtyState::UpToDate, oldest: None })
-			.collect();
+	let mut cancels = Vec::new();
+	for id in cancelled_nodes {
+		if !pending.owners_by_node.contains_key(&id)
+			&& let Some(param_id) = pending.param_ids.remove(&id)
+		{
+			pending.by_param.remove(&param_id);
+			cancels.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
+		}
+	}
+	if !cancels.is_empty() {
 		requester.cancel(entity, &cancels);
 	}
 	if !requested_nodes.is_empty() {
 		// Deduplicate in case a node was cancelled and requested again above.
-		let mut unique_reqs: Vec<Request<NodeBoundsData>> = Vec::new();
+		let mut unique_ids: Vec<SceneNodeId> = Vec::new();
 		for id in requested_nodes {
-			if pending.owners_by_node.contains_key(&id) && !unique_reqs.iter().any(|r| r.params == id) {
-				unique_reqs.push(Request::new(id, DirtyState::UpToDate));
+			if pending.owners_by_node.contains_key(&id) && !unique_ids.contains(&id) {
+				unique_ids.push(id);
 			}
 		}
-		if !unique_reqs.is_empty() {
-			let results = requester.request(entity, &unique_reqs);
-			for (req, result) in unique_reqs.into_iter().zip(results) {
+		if !unique_ids.is_empty() {
+			let results = {
+				let unique_reqs: Vec<StorageRequestArgs<'_, NodeBoundsData>> = unique_ids.iter()
+					.map(|id| StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate })
+					.collect();
+				requester.request(entity, &unique_reqs)
+			};
+			for (id, (param_id, result)) in unique_ids.into_iter().zip(results) {
+				pending.param_ids.insert(id, param_id);
+				pending.by_param.insert(param_id, id);
 				if let Some((bounds, _)) = result {
-					node.ready.push((req.params, bounds));
+					node.ready.push((param_id, bounds));
 				}
 			}
 		}
 	}
 	let mut delivered_cancels = Vec::new();
-	for (node_id, bounds) in std::mem::take(&mut node.ready) {
+	for (param_id, bounds) in std::mem::take(&mut node.ready) {
+		let Some(&node_id) = pending.by_param.get(&param_id) else {
+			warn!(?param_id, "ignoring bounds for an unknown param");
+			continue;
+		};
 		let Some(grid) = scene_nodes.entity(node_id) else {
 			warn!(?node_id, "ignoring bounds for a missing scene node");
 			continue;
@@ -236,14 +252,13 @@ pub(super) fn update_presence(
 			continue;
 		};
 		if pending.deliver(node_id, bounds, restriction) {
-			delivered_cancels.push(node_id);
+			pending.param_ids.remove(&node_id);
+			pending.by_param.remove(&param_id);
+			delivered_cancels.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
 		}
 	}
 	if !delivered_cancels.is_empty() {
-		let cancels: Vec<_> = delivered_cancels.iter()
-			.map(|id| CancelArgs { params: id, latest: DirtyState::UpToDate, oldest: None })
-			.collect();
-		requester.cancel(entity, &cancels);
+		requester.cancel(entity, &delivered_cancels);
 	}
 }
 

@@ -7,8 +7,8 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData};
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, Request,
-	simple::{self, api::{CancelArgs, DirtyDataArgs, FulfillerAPI, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}},
+	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId,
+	simple::{self, api::{CancelArgs, DirtyDataArgs, FulfillerAPI, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}},
 	streaming::api::{DirtyDataArgs as StreamDirtyDataArgs, FinishArgs, PushArgs, Requester, RequesterAPI, SimpleRequesterAPI},
 };
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileBvh, RegisterTileClass, TileKey, TileSceneQuery};
@@ -63,11 +63,12 @@ fn build_occupancy_tile(key: TileKey, inputs: &[VoxelRegion]) -> Option<Occupanc
 }
 
 enum OccupancyNodeEvent {
-	Request(OccupancyParams),
-	Cancel(OccupancyParams),
+	Request(ParamId, OccupancyParams),
+	Cancel(ParamId),
 }
 
 struct OccupancyTileState {
+	param_id: ParamId,
 	voxels: VoxelRequest,
 	waiting: bool,
 	passed: bool,
@@ -79,9 +80,10 @@ struct OccupancyTileNode {
 	events: Vec<OccupancyNodeEvent>,
 	voxels: StreamGatherer<VoxelData>,
 	tiles: FxHashMap<OccupancyParams, OccupancyTileState>,
+	by_param: FxHashMap<ParamId, OccupancyParams>,
 	tiles_by_voxels: FxHashMap<VoxelRequest, FxHashSet<OccupancyParams>>,
 	building: FxHashSet<OccupancyParams>,
-	dirtied: Vec<(OccupancyParams, Option<VoxelEdit>)>,
+	dirtied: Vec<(ParamId, Option<VoxelEdit>)>,
 }
 
 impl OccupancyTileNode {
@@ -103,21 +105,22 @@ impl OccupancyTileNode {
 }
 
 impl SimpleFulfillerAPI<OccupancyTile> for OccupancyTileNode {
-	fn cost(&self, requests: &[Request<OccupancyTile>]) -> SmallVec<[Option<f32>; 4]> {
+	fn cost(&self, requests: &[CostArgs<'_, OccupancyTile>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, requests: &mut [Option<Request<OccupancyTile>>]) {
+	fn request(&mut self, requests: &mut [Option<RequestArgs<OccupancyTile>>]) {
 		for request in requests {
-			let Some(request) = request.take() else { continue };
-			self.events.push(OccupancyNodeEvent::Request(request.params));
+			let Some(RequestArgs { param_id, params, .. }) = request.take() else { continue };
+			self.events.push(OccupancyNodeEvent::Request(param_id, params));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[CancelArgs<'_, OccupancyTile>]) {
+	fn cancel(&mut self, cancels: &[CancelArgs]) {
 		for cancel in cancels {
 			if cancel.latest != DirtyState::UpToDate || cancel.oldest.is_some() { continue; }
-			self.events.push(OccupancyNodeEvent::Cancel(*cancel.params));
+			self.dirtied.retain(|&(d_param_id, _)| d_param_id != cancel.param_id);
+			self.events.push(OccupancyNodeEvent::Cancel(cancel.param_id));
 		}
 	}
 }
@@ -130,7 +133,7 @@ impl simple::diff::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
 	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, OccupancyTile>>]) -> SmallVec<[bool; 4]> {
 		let mut out = SmallVec::with_capacity(requests.len());
 		for req in requests {
-			let Some(DiffApplyArgs { params: tile, data: output, diffs: edits }) = req.take() else {
+			let Some(DiffApplyArgs { params: tile, data: output, diffs: edits, .. }) = req.take() else {
 				out.push(false);
 				continue;
 			};
@@ -144,22 +147,22 @@ impl simple::diff::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
 }
 
 impl SimpleRequesterAPI<VoxelData> for OccupancyTileNode {
-	fn push(&mut self, pushes: &mut [Option<PushArgs<'_, VoxelData>>]) {
+	fn push(&mut self, pushes: &mut [Option<PushArgs<VoxelData>>]) {
 		for push in pushes {
-			let Some(PushArgs { stream_id, params, dirty_state, data }) = push.take() else { continue };
-			self.voxels.push_data(stream_id, params, dirty_state, data);
+			let Some(PushArgs { stream_id, param_id, dirty_state, data }) = push.take() else { continue };
+			self.voxels.push_data(stream_id, param_id, dirty_state, data);
 		}
 	}
 
-	fn finish(&mut self, finishes: &[FinishArgs<'_, VoxelData>]) {
+	fn finish(&mut self, finishes: &[FinishArgs]) {
 		for finish in finishes {
-			self.voxels.finish_data(finish.stream_id, finish.params);
+			self.voxels.finish_data(finish.stream_id, finish.param_id);
 		}
 	}
 
 	fn dirty_data(&mut self, dirtied: &[StreamDirtyDataArgs<'_, VoxelData>]) {
 		for dirty in dirtied {
-			self.voxels.dirty_data(dirty.params, dirty.diff);
+			self.voxels.dirty_data(dirty.param_id, dirty.diff);
 		}
 	}
 }
@@ -175,19 +178,22 @@ fn update_occupancy_tiles(
 	let mut to_request: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 	for event in std::mem::take(&mut node.events) {
 		match event {
-			OccupancyNodeEvent::Request(tile) => {
+			OccupancyNodeEvent::Request(param_id, tile) => {
+				node.by_param.insert(param_id, tile);
 				let state = node.tiles.entry(tile).or_insert_with(|| {
 					assert_eq!(tile.1.lod, 0, "occupancy tiles must use LOD 0");
 					let voxels = VoxelRequest { grid: tile.0, area: tile.1.region, lod: 0, voxel_type: None };
 					node.tiles_by_voxels.entry(voxels).or_default().insert(tile);
-					OccupancyTileState { voxels, waiting: false, passed: false, build: None }
+					OccupancyTileState { param_id, voxels, waiting: false, passed: false, build: None }
 				});
+				state.param_id = param_id;
 				if state.waiting || state.build.is_some() { continue; }
 				let voxels = state.voxels;
 				state.waiting = true;
 				to_request.push(voxels);
 			}
-			OccupancyNodeEvent::Cancel(tile) => {
+			OccupancyNodeEvent::Cancel(param_id) => {
+				let Some(tile) = node.by_param.remove(&param_id) else { continue };
 				node.building.remove(&tile);
 				let Some(state) = node.tiles.remove(&tile) else { continue };
 				let Some(tiles) = node.tiles_by_voxels.get_mut(&state.voxels) else { continue };
@@ -223,11 +229,11 @@ fn update_occupancy_tiles(
 				let applies = edit.is_some();
 				let mut rebuild = false;
 				for tile in tiles {
-					let passed = node.tiles[&tile].passed;
-					if applies && passed {
-						node.dirtied.push((tile, edit.clone()));
+					let state = &node.tiles[&tile];
+					if applies && state.passed {
+						node.dirtied.push((state.param_id, edit.clone()));
 					} else {
-						if passed { node.dirtied.push((tile, None)); }
+						if state.passed { node.dirtied.push((state.param_id, None)); }
 						rebuild = true;
 					}
 				}
@@ -242,8 +248,7 @@ fn update_occupancy_tiles(
 		node.voxels.request_fresh(&mut requester, entity, &rebuild_requests);
 	}
 
-	let mut ready_tiles: SmallVec<[OccupancyParams; 8]> = SmallVec::new();
-	let mut ready_outputs: SmallVec<[Option<Option<OccupancyTileData>>; 8]> = SmallVec::new();
+	let mut passes: SmallVec<[Option<StoragePassDataArgs<OccupancyTile>>; 8]> = SmallVec::new();
 	for tile in std::mem::take(&mut node.building) {
 		let Some(state) = node.tiles.get_mut(&tile) else { continue };
 		let Some(build) = &mut state.build else { continue };
@@ -253,19 +258,14 @@ fn update_occupancy_tiles(
 		};
 		state.build = None;
 		state.passed = true;
-		ready_tiles.push(tile);
-		ready_outputs.push(Some(output));
+		passes.push(Some(StoragePassDataArgs {
+			fulfiller: entity,
+			param_id: state.param_id,
+			dirty_state: DirtyState::UpToDate,
+			data: output,
+		}));
 	}
-	if !ready_tiles.is_empty() {
-		let mut passes: SmallVec<[Option<StoragePassDataArgs<'_, OccupancyTile>>; 8]> = ready_tiles.iter()
-			.zip(ready_outputs.iter_mut())
-			.map(|(tile, output)| Some(StoragePassDataArgs {
-				fulfiller: entity,
-				params: tile,
-				dirty_state: DirtyState::UpToDate,
-				data: output.take().expect("Matched ready tile output"),
-			}))
-			.collect();
+	if !passes.is_empty() {
 		passer.pass_data(&mut passes);
 	}
 }
@@ -279,7 +279,7 @@ fn dirty_occupancy_tiles(
 	let tick = dirtier.current_tick();
 	let dirtied_items = std::mem::take(&mut node.dirtied);
 	let dirtied: SmallVec<[DirtyDataArgs<'_, OccupancyTile>; 8]> = dirtied_items.iter()
-		.map(|(tile, edit)| DirtyDataArgs { params: tile, last_clean_tick: tick, diff: edit.as_ref() })
+		.map(|(param_id, edit)| DirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: edit.as_ref() })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }
