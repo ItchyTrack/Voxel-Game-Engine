@@ -3,16 +3,17 @@ use std::sync::Arc;
 use bevy::math::{IVec3, UVec3};
 use bile_data::streaming::api::StreamId;
 use bile_math::NonZeroRegion;
-use bile_tiles::{TileIndex, TileIndexKey};
+use bile_tiles::TileIndex;
 use crossbeam_channel::Sender;
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use tile_data::{CHUNK_SIZE, chunk_origin, chunk_region};
 use voxel_data::{
 	compressed_voxels::CompressedVoxels,
 	voxels::{VoxelTypeInfo, Voxels},
 };
 use voxel_mass::{MassError, MassProperties, VoxelMassReaders, mass_properties_of_voxels};
-use voxel_sources::edit::{GridEdit, GridGeneration};
+use voxel_sources::{ChunkKey, edit::{GridEdit, GridGeneration}};
 use voxel_tasks::CancellationToken;
 
 use super::voxel_store_source::StoreMessage;
@@ -82,13 +83,6 @@ pub(crate) struct ServingRequest {
 	pub(crate) chunks: Vec<(IVec3, Option<Arc<ChunkVersion>>)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ChunkKey(IVec3);
-
-impl TileIndexKey for ChunkKey {
-	fn region(self) -> NonZeroRegion { chunk_region(self.0) }
-}
-
 #[derive(Default)]
 pub struct GridStore {
 	chunks: FxHashMap<IVec3, StoredChunk>,
@@ -98,17 +92,36 @@ pub struct GridStore {
 }
 
 impl GridStore {
+	fn insert_chunk_entry(&mut self, chunk: IVec3, default_ownership: ChunkOwnership) -> bool {
+		if self.chunks.contains_key(&chunk) {
+			return false;
+		}
+		self.chunks.insert(chunk, StoredChunk::new(default_ownership));
+		let region = chunk_region(chunk);
+		self.bounds = Some(match self.bounds {
+			Some(bounds) => NonZeroRegion::from_min_end(bounds.min().min(region.min()), bounds.end().max(region.end())).unwrap(),
+			None => region,
+		});
+		true
+	}
+
 	fn ensure_chunk(&mut self, chunk: IVec3, default_ownership: ChunkOwnership) -> &mut StoredChunk {
-		if !self.chunks.contains_key(&chunk) {
+		if self.insert_chunk_entry(chunk, default_ownership) {
 			self.chunk_index.insert(ChunkKey(chunk));
-			self.chunks.insert(chunk, StoredChunk::new(default_ownership));
-			let region = chunk_region(chunk);
-			self.bounds = Some(match self.bounds {
-				Some(bounds) => NonZeroRegion::from_min_end(bounds.min().min(region.min()), bounds.end().max(region.end())).unwrap(),
-				None => region,
-			});
 		}
 		self.chunks.get_mut(&chunk).unwrap()
+	}
+
+	pub(crate) fn ensure_chunks(&mut self, chunks: &[IVec3], default_ownership: ChunkOwnership) {
+		let mut added = SmallVec::<[ChunkKey; 8]>::new();
+		for &chunk in chunks {
+			if self.insert_chunk_entry(chunk, default_ownership) {
+				added.push(ChunkKey(chunk));
+			}
+		}
+		if !added.is_empty() {
+			self.chunk_index.insert_batch(added);
+		}
 	}
 
 	pub(crate) fn for_each_chunk_in(&self, region: NonZeroRegion, mut f: impl FnMut(IVec3)) {
@@ -129,38 +142,59 @@ impl GridStore {
 		self.chunks.get(&chunk).map_or(ChunkOwnership::Unowned, |chunk| chunk.ownership)
 	}
 
-	pub(crate) fn begin_acquiring(&mut self, chunk: IVec3) {
-		let stored = self.ensure_chunk(chunk, ChunkOwnership::Acquiring);
-		stored.ownership = ChunkOwnership::Acquiring;
+	pub(crate) fn begin_acquiring_batch(&mut self, chunks: &[IVec3]) {
+		self.ensure_chunks(chunks, ChunkOwnership::Acquiring);
+		for &chunk in chunks {
+			if let Some(stored) = self.chunks.get_mut(&chunk) {
+				stored.ownership = ChunkOwnership::Acquiring;
+			}
+		}
 	}
 
 	pub(crate) fn get_chunk(&self, chunk: IVec3) -> Option<Arc<ChunkVersion>> {
 		self.chunks.get(&chunk)?.get()
 	}
 
-	pub(crate) fn lose_chunk(&mut self, chunk: IVec3, mass_readers: &VoxelMassReaders) -> Option<MassProperties> {
-		let stored = self.chunks.remove(&chunk)?;
-		self.chunk_index.remove(ChunkKey(chunk));
+	pub(crate) fn lose_chunks(
+		&mut self,
+		chunks: &[IVec3],
+		mass_readers: &VoxelMassReaders,
+		mut on_lost: impl FnMut(IVec3, Option<MassProperties>),
+	) {
+		let mut removed_keys = SmallVec::<[ChunkKey; 8]>::new();
+		let mut recompute_bounds = false;
+		for &chunk in chunks {
+			let Some(stored) = self.chunks.remove(&chunk) else { continue };
+			removed_keys.push(ChunkKey(chunk));
+			if !recompute_bounds && let Some(bounds) = self.bounds {
+				let lost = chunk_region(chunk);
+				if lost.min().cmpeq(bounds.min()).any() || lost.end().cmpeq(bounds.end()).any() {
+					recompute_bounds = true;
+				}
+			}
+			let removed_mass = (stored.ownership != ChunkOwnership::Unowned).then(|| {
+				stored.get()
+					.and_then(|version| version.voxels())
+					.map_or(MassProperties::ZERO, |voxels| chunk_mass(mass_readers, chunk, &voxels))
+			});
+			on_lost(chunk, removed_mass);
+		}
+		if removed_keys.is_empty() {
+			return;
+		}
+		self.chunk_index.remove_batch(removed_keys);
 		if self.chunks.is_empty() {
 			self.bounds = None;
-		} else if let Some(bounds) = self.bounds {
-			let lost = chunk_region(chunk);
-			if lost.min().cmpeq(bounds.min()).any() || lost.end().cmpeq(bounds.end()).any() {
-				let mut iter = self.chunks.keys().copied();
-				let first = iter.next().unwrap();
-				let (mut min, mut max) = (first, first);
-				for c in iter {
-					min = min.min(c);
-					max = max.max(c);
-				}
-				self.bounds = NonZeroRegion::from_min_end(chunk_origin(min), chunk_origin(max + IVec3::ONE));
+		} else if recompute_bounds {
+			let mut iter = self.chunks.keys().copied();
+			let first = iter.next().unwrap();
+			let (mut min, mut max) = (first, first);
+			for c in iter {
+				min = min.min(c);
+				max = max.max(c);
 			}
+			self.bounds = NonZeroRegion::from_min_end(chunk_origin(min), chunk_origin(max + IVec3::ONE));
 		}
-		(stored.ownership != ChunkOwnership::Unowned).then(|| {
-			stored.get()
-				.and_then(|version| version.voxels())
-				.map_or(MassProperties::ZERO, |voxels| chunk_mass(mass_readers, chunk, &voxels))
-		})
 	}
 
 	pub(crate) fn complete_acquisition(

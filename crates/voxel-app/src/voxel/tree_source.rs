@@ -9,7 +9,7 @@ use bile_data::{
 		ownership::{api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI}, storage::BileRegisterOwnershipFulfiller},
 	}, streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamId, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
-use bile_tiles::TileIndex;
+use bile_tiles::{TileIndex, TileKeyMap};
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -21,7 +21,7 @@ use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use voxel_physics::{IsStatic, RigidBody, components::VoxelCollider};
 use voxel_lightyear::ReplicateVoxels;
-use voxel_sources::{ChunkData, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
+use voxel_sources::{ChunkData, ChunkKey, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick, edit::GridEditIdManager};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use tile_data::{VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMass, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
@@ -87,10 +87,10 @@ impl Plugin for TreeSourcePlugin {
 		let bounds = estimated_chunk_bounds(self.settings);
 		let chunks = Arc::new(generate_tree_chunks(self.settings));
 		let mass_readers = app.world().resource::<VoxelMassReaders>();
-		let mut ordered_chunks: Vec<_> = chunks.iter().collect();
+		let mut ordered_chunks: Vec<_> = chunks.iter().map(|(ChunkKey(chunk), voxels)| (chunk, voxels)).collect();
 		ordered_chunks.sort_by_key(|(chunk, _)| (chunk.z, chunk.y, chunk.x));
 		let chunk_masses: Vec<_> = ordered_chunks.iter().map(|(chunk, voxels)| {
-			mass_properties_of_voxels(mass_readers, voxels, chunk_origin(**chunk)).unwrap_or(MassProperties::ZERO)
+			mass_properties_of_voxels(mass_readers, voxels, chunk_origin(*chunk)).unwrap_or(MassProperties::ZERO)
 		}).collect();
 		let mass = MassProperties::sum(chunk_masses);
 		app.world_mut().spawn((
@@ -145,7 +145,7 @@ struct TreeSource {
 	given_chunks: FxHashSet<IVec3>,
 	grid: Arc<OnceLock<GridId>>,
 	bounds: NonZeroRegion,
-	chunks: Arc<FxHashMap<IVec3, Voxels>>,
+	chunks: Arc<TileKeyMap<Voxels, ChunkKey>>,
 	mass: MassProperties,
 	sender: Sender<TreeMessage>,
 	receiver: Receiver<TreeMessage>,
@@ -165,7 +165,7 @@ impl TreeSource {
 	fn new(
 		grid: Arc<OnceLock<GridId>>,
 		bounds: NonZeroRegion,
-		chunks: Arc<FxHashMap<IVec3, Voxels>>,
+		chunks: Arc<TileKeyMap<Voxels, ChunkKey>>,
 		mass: MassProperties,
 	) -> Self {
 		let (sender, receiver) = crossbeam_channel::unbounded();
@@ -234,10 +234,12 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 
 			let guard = TreeFinishGuard { stream_id, sender: self.sender.clone() };
 			let Some(overlap) = params.area.intersection(self.bounds) else { continue; };
-			let owned_chunks: Vec<_> = self.chunks.keys()
-				.copied()
-				.filter(|chunk| overlap.intersects(chunk_region(*chunk)) && !self.given_chunks.contains(chunk))
-				.collect();
+			let mut owned_chunks = Vec::new();
+			self.chunks.for_each_overlapping(overlap, |ChunkKey(chunk)| {
+				if !self.given_chunks.contains(&chunk) {
+					owned_chunks.push(chunk);
+				}
+			});
 			if owned_chunks.is_empty() { continue; }
 			let (region, lod, voxel_type) = (params.area, params.lod, params.voxel_type);
 
@@ -255,7 +257,7 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 					let mut merged: Option<Voxels> = None;
 					for &chunk in &owned_chunks {
 						if cancellation.is_cancelled() { break; }
-						if let Some(part) = chunks.get(&chunk) {
+						if let Some(part) = chunks.get(ChunkKey(chunk)) {
 							let offset = chunk_origin(chunk) - region.min();
 							merged.get_or_insert_with(Voxels::new::<BasicVoxel>).merge_from(part, offset);
 						}
@@ -266,7 +268,7 @@ impl gather::ProducingNodeAPI<VoxelData> for TreeSource {
 					downsample_region(
 						region,
 						lod as f32,
-						owned_chunks.iter().filter_map(|chunk| Some((*chunk, chunks.get(chunk)?))),
+						owned_chunks.iter().filter_map(|&chunk| Some((chunk, chunks.get(ChunkKey(chunk))?))),
 					)
 				};
 				if !cancellation.is_cancelled()
@@ -316,7 +318,7 @@ impl SimpleFulfillerAPI<ChunkData> for TreeSource {
 			let Some(request) = request.take() else { continue };
 			let (grid, chunk) = request.params;
 			let voxels = self.is_mine(grid)
-				.then(|| self.chunks.get(&chunk).cloned().map(Arc::new))
+				.then(|| self.chunks.get(ChunkKey(chunk)).cloned().map(Arc::new))
 				.flatten();
 			self.immediate_chunk_passes.push(((grid, chunk), DirtyState::UpToDate, voxels));
 		}
@@ -592,18 +594,20 @@ fn build_tree_model(settings: TreeSettings) -> TreeModel {
 	TreeModel { branches, leaves, settings }
 }
 
-fn generate_tree_chunks(settings: TreeSettings) -> FxHashMap<IVec3, Voxels> {
+fn generate_tree_chunks(settings: TreeSettings) -> TileKeyMap<Voxels, ChunkKey> {
 	let mut points_by_chunk = FxHashMap::<IVec3, Vec<(UVec3, BasicVoxel)>>::default();
 	for (position, voxel) in generate_tree_voxels(settings) {
 		let chunk = chunk_of(position);
 		points_by_chunk.entry(chunk).or_default().push(((position - chunk_origin(chunk)).as_uvec3(), voxel));
 	}
-	points_by_chunk.into_iter().map(|(chunk, points)| {
+	let mut out = TileKeyMap::default();
+	out.insert_batch(points_by_chunk.into_iter().map(|(chunk, points)| {
 		let refs: Vec<_> = points.iter().map(|(position, voxel)| (*position, voxel.get_ref())).collect();
 		let mut voxels = Voxels::new::<BasicVoxel>();
 		voxels.add_voxels(&refs);
-		(chunk, voxels)
-	}).collect()
+		(ChunkKey(chunk), voxels)
+	}));
+	out
 }
 
 fn generate_tree_voxels(settings: TreeSettings) -> FxHashMap<IVec3, BasicVoxel> {

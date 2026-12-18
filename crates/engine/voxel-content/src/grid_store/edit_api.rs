@@ -94,9 +94,7 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 		{
 			let mut store = self.store.p0().into_inner().1;
 			store.set_mass_readers(self.voxel_mass_readers.clone());
-			for &chunk in &acquiring {
-				store.begin_acquisition(grid, chunk, voxel_type, previous_generation);
-			}
+			store.begin_acquisitions(grid, &acquiring, voxel_type, previous_generation);
 			for ((chunk, _), reserved_error) in chunk_ownership.into_iter().zip(reservations) {
 				store.apply_edit_or_queue(grid, chunk, voxel_type, generation, edit.clone(), reserved_error);
 			}

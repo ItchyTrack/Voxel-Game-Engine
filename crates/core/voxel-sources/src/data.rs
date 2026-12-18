@@ -8,7 +8,7 @@ use bile_data::{
 };
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndexKey;
-use tile_data::VoxelRegionResult;
+use tile_data::{VoxelRegionResult, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelTypeId, Voxels}};
 
 use crate::edit::VoxelEdit;
@@ -36,6 +36,14 @@ impl DataType for VoxelData {
 	type Params = VoxelRequest;
 	type Data = VoxelRegion;
 	type Diff = VoxelEdit;
+}
+
+/// Spatial index key for a chunk-sized region at chunk coordinate `self.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChunkKey(pub IVec3);
+
+impl TileIndexKey for ChunkKey {
+	fn region(self) -> NonZeroRegion { chunk_region(self.0) }
 }
 
 /// The base voxels of a single chunk, owned by one source at a time.

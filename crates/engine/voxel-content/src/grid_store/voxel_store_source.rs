@@ -133,6 +133,13 @@ impl VoxelStoreSource {
 
 	/// Stores chunks of a grid no other source has. The store owns them from now on.
 	pub fn insert_chunk_data(&mut self, grid: GridId, chunk_data: FxHashMap<IVec3, Voxels>) {
+		if chunk_data.is_empty() {
+			return;
+		}
+		let keys: SmallVec<[IVec3; 8]> = chunk_data.keys().copied().collect();
+		self.grids.entry(grid).or_default().ensure_chunks(&keys, ChunkOwnership::Owned);
+		let mut removed = MassProperties::ZERO;
+		let mut added = MassProperties::ZERO;
 		for (chunk, voxels) in chunk_data {
 			let store = self.grids.entry(grid).or_default();
 			let previous = store.get_chunk(chunk)
@@ -140,8 +147,10 @@ impl VoxelStoreSource {
 				.map_or(MassProperties::ZERO, |voxels| chunk_mass(&self.mass_readers, chunk, &voxels));
 			let exact = chunk_mass(&self.mass_readers, chunk, &voxels);
 			store.save_chunk(chunk, GridGeneration::default(), &voxels);
-			self.change_mass(grid, MassDelta { removed: previous, added: exact, ..default() });
+			removed = removed.add(previous);
+			added = added.add(exact);
 		}
+		self.change_mass(grid, MassDelta { removed, added, ..default() });
 	}
 
 	pub(crate) fn set_mass_readers(&mut self, mass_readers: VoxelMassReaders) {
@@ -160,10 +169,15 @@ impl VoxelStoreSource {
 		self.mass_deltas.push((grid, delta));
 	}
 
-	/// Takes the chunk from its owner. Its voxels are requested via [`ChunkData`] transfer before completing.
-	pub(crate) fn begin_acquisition(&mut self, grid: GridId, chunk: IVec3, voxel_type: VoxelTypeInfo, baseline_generation: GridGeneration) {
-		self.grids.entry(grid).or_default().begin_acquiring(chunk);
-		self.acquisitions.insert((grid, chunk), Acquisition { voxel_type, generation: baseline_generation, queued_edits: Vec::new() });
+	/// Takes chunks from their owners. Their voxels are requested via [`ChunkData`] transfer before completing.
+	pub(crate) fn begin_acquisitions(&mut self, grid: GridId, chunks: &[IVec3], voxel_type: VoxelTypeInfo, baseline_generation: GridGeneration) {
+		if chunks.is_empty() {
+			return;
+		}
+		self.grids.entry(grid).or_default().begin_acquiring_batch(chunks);
+		for &chunk in chunks {
+			self.acquisitions.insert((grid, chunk), Acquisition { voxel_type, generation: baseline_generation, queued_edits: Vec::new() });
+		}
 	}
 
 	pub(crate) fn apply_edit_or_queue(
@@ -417,22 +431,37 @@ impl SimpleFulfillerAPI<ChunkData> for VoxelStoreSource {
 impl OwnershipFulfillerAPI<ChunkData> for VoxelStoreSource {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
 		let tick = chunk_ownership_tick(ownership_params);
-		let mut lost_regions: SmallVec<[(GridId, NonZeroRegion); 8]> = SmallVec::new();
-		for &&(grid, chunk) in params {
-			let Some(store) = self.grids.get_mut(&grid) else { continue };
-			let Some(removed_mass) = store.lose_chunk(chunk, &self.mass_readers) else { continue };
-			self.acquisitions.remove(&(grid, chunk));
-			self.change_mass(grid, MassDelta { removed: removed_mass, ..default() });
-			lost_regions.push((grid, chunk_region(chunk)));
-		}
-		if lost_regions.is_empty() { return; }
-		lost_regions.sort_by_key(|(grid, _)| *grid);
-		let mut regions: SmallVec<[NonZeroRegion; 8]> = SmallVec::new();
-		for chunk in lost_regions.chunk_by(|a, b| a.0 == b.0) {
-			let grid = chunk[0].0;
+		let mut by_grid = SmallVec::<[(GridId, IVec3); 8]>::new();
+		by_grid.extend(params.iter().map(|&&(grid, chunk)| (grid, chunk)));
+		if by_grid.is_empty() { return; }
+		by_grid.sort_by_key(|(grid, _)| *grid);
+
+		let mut grid_chunks = SmallVec::<[IVec3; 8]>::new();
+		let mut regions = SmallVec::<[NonZeroRegion; 8]>::new();
+		for group in by_grid.chunk_by(|a, b| a.0 == b.0) {
+			let grid = group[0].0;
+			if !self.grids.contains_key(&grid) { continue; }
+			grid_chunks.clear();
+			grid_chunks.extend(group.iter().map(|&(_, chunk)| chunk));
+
+			let mut mass_removed = MassProperties::ZERO;
+			let mut lost_any = false;
 			regions.clear();
-			regions.extend(chunk.iter().map(|&(_, region)| region));
-			self.mark_in_flight_dirty_regions(grid, &regions, tick);
+			let Self { grids, acquisitions, mass_readers, .. } = self;
+			let Some(store) = grids.get_mut(&grid) else { continue };
+			store.lose_chunks(&grid_chunks, mass_readers, |chunk, removed_mass| {
+				let Some(removed) = removed_mass else { return };
+				acquisitions.remove(&(grid, chunk));
+				mass_removed = mass_removed.add(removed);
+				lost_any = true;
+				regions.push(chunk_region(chunk));
+			});
+			if lost_any {
+				self.change_mass(grid, MassDelta { removed: mass_removed, ..default() });
+			}
+			if !regions.is_empty() {
+				self.mark_in_flight_dirty_regions(grid, &regions, tick);
+			}
 		}
 	}
 

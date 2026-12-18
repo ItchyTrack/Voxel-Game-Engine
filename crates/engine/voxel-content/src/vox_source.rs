@@ -18,7 +18,7 @@ use bile_data::{
 	streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
-use bile_tiles::TileIndex;
+use bile_tiles::{TileIndex, TileKeySet};
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -28,7 +28,7 @@ use voxel_data::{
 	voxels::{VoxelType, Voxels},
 };
 use voxel_mass::{GridMassParts, MassDelta, MassError, MassPart, MassProperties, VoxelMassPlugin, VoxelMassReaders, mass_properties_of_voxels};
-use voxel_sources::{ChunkData, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
+use voxel_sources::{ChunkData, ChunkKey, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use voxel_trees::grid_tree::NonZeroRegion;
 use tile_data::{CHUNK_SIZE, VoxelRegionResult, chunk_aligned, chunk_of, chunk_origin, chunk_region};
@@ -79,7 +79,7 @@ struct VoxStream {
 /// Serves the voxels of `.vox` files to the grids with a [`VoxFileGrid`] of the same voxel type.
 #[derive(Component)]
 pub struct VoxFileSource<T: VoxMaterialVoxel> {
-	given_chunks: FxHashMap<GridId, FxHashSet<IVec3>>,
+	given_chunks: FxHashMap<GridId, TileKeySet<ChunkKey>>,
 	next_chunk_request_id: u64,
 	chunk_requests: FxHashMap<(GridId, IVec3), VoxChunkRequest>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
@@ -418,12 +418,12 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<
 				let Some(available) = file.available_area.map(|area| chunk_aligned(area.translated(binding.binding.offset))) else { continue };
 				if !available.intersects(params.area) { continue; }
 			}
-			let given: FxHashSet<IVec3> = self.given_chunks.get(&params.grid)
-				.into_iter()
-				.flatten()
-				.copied()
-				.filter(|&chunk| params.area.intersects(chunk_region(chunk)))
-				.collect();
+			let mut given = FxHashSet::default();
+			if let Some(given_set) = self.given_chunks.get(&params.grid) {
+				given_set.for_each_overlapping(params.area, |ChunkKey(chunk)| {
+					given.insert(chunk);
+				});
+			}
 			AsyncPriorityTaskPool::get().spawn(1.0, async move {
 				let _guard = guard;
 				let _span = bevy::log::info_span!("VoxSource build").entered();
@@ -505,7 +505,7 @@ impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
 		let bindings = self.inner.bindings.read().unwrap();
 		requests.iter().map(|request| {
 			let (grid, chunk) = request.params;
-			(bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
+			(bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(ChunkKey(chunk)))).then_some(1.0)
 		}).collect()
 	}
 
@@ -561,20 +561,23 @@ impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
 impl<T: VoxMaterialVoxel> OwnershipFulfillerAPI<ChunkData> for VoxFileSource<T> {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
 		let tick = chunk_ownership_tick(ownership_params);
-		let mut lost_regions: SmallVec<[(GridId, NonZeroRegion); 8]> = SmallVec::new();
-		for &&(grid, chunk) in params {
-			if self.given_chunks.entry(grid).or_default().insert(chunk) {
-				self.pending_mass_transfers.insert((grid, chunk));
-				lost_regions.push((grid, chunk_region(chunk)));
-			}
-		}
-		if lost_regions.is_empty() { return; }
-		lost_regions.sort_by_key(|(grid, _)| *grid);
-		let mut regions: SmallVec<[NonZeroRegion; 8]> = SmallVec::new();
-		for chunk in lost_regions.chunk_by(|a, b| a.0 == b.0) {
-			let grid = chunk[0].0;
+		let mut by_grid = SmallVec::<[(GridId, ChunkKey); 8]>::new();
+		by_grid.extend(params.iter().map(|&&(grid, chunk)| (grid, ChunkKey(chunk))));
+		if by_grid.is_empty() { return; }
+		by_grid.sort_by_key(|(grid, _)| *grid);
+
+		let mut newly_given = SmallVec::<[ChunkKey; 16]>::new();
+		let mut regions = SmallVec::<[NonZeroRegion; 8]>::new();
+		for group in by_grid.chunk_by(|a, b| a.0 == b.0) {
+			let grid = group[0].0;
+			newly_given.clear();
+			self.given_chunks.entry(grid).or_default().insert_batch_into(group.iter().map(|&(_, key)| key), &mut newly_given);
+			if newly_given.is_empty() { continue; }
 			regions.clear();
-			regions.extend(chunk.iter().map(|&(_, region)| region));
+			for &ChunkKey(chunk) in &newly_given {
+				self.pending_mass_transfers.insert((grid, chunk));
+				regions.push(chunk_region(chunk));
+			}
 			self.mark_in_flight_dirty_regions(grid, &regions, tick);
 		}
 	}

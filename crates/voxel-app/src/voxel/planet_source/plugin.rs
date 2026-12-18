@@ -18,11 +18,11 @@ use bile_data::{
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
-use bile_tiles::TileIndex;
+use bile_tiles::{TileIndex, TileKeySet};
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use tile_data::{VoxelRegionResult, chunk_region};
+use tile_data::{VoxelRegionResult, chunk_of, chunk_region};
 use voxel_data::voxels::{VoxelType, Voxels};
 use voxel_data::grid::{Grid, GridId};
 use voxel_physics::{components::VoxelCollider, IsStatic, RigidBody};
@@ -108,7 +108,7 @@ struct PlanetMassStream {
 
 #[derive(Component)]
 struct ProceduralPlanetSource {
-	negative_areas: FxHashMap<GridId, FxHashSet<NonZeroRegion>>,
+	negative_areas: FxHashMap<GridId, TileKeySet<NonZeroRegion>>,
 	next_chunk_request_id: u64,
 	chunk_requests: FxHashMap<(GridId, IVec3), PlanetChunkRequest>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
@@ -219,12 +219,10 @@ impl gather::ProducingNodeAPI<VoxelData> for ProceduralPlanetSource {
 
 			let guard = PlanetFinishGuard { stream_id, sender: self.sender.clone() };
 			let Some(active_region) = params.area.intersection(tile.bounds) else { continue; };
-			let negative_areas: Vec<NonZeroRegion> = self.negative_areas.get(&params.grid)
-				.into_iter()
-				.flatten()
-				.copied()
-				.filter(|area| area.intersects(active_region))
-				.collect();
+			let mut negative_areas = Vec::new();
+			if let Some(areas) = self.negative_areas.get(&params.grid) {
+				areas.for_each_overlapping(active_region, |area| negative_areas.push(area));
+			}
 			if negative_areas.iter().any(|neg| neg.contains_region(active_region)) {
 				continue;
 			}
@@ -292,7 +290,7 @@ impl SimpleFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| {
 			let (grid, chunk) = request.params;
-			(self.serves(grid) && self.negative_areas.get(&grid).is_none_or(|areas| !areas.contains(&chunk_region(chunk)))).then_some(1.0)
+			(self.serves(grid) && self.negative_areas.get(&grid).is_none_or(|areas| !areas.contains(chunk_region(chunk)))).then_some(1.0)
 		}).collect()
 	}
 
@@ -352,22 +350,22 @@ impl SimpleFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 impl OwnershipFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
 		let tick = chunk_ownership_tick(ownership_params);
-		let mut lost_regions: SmallVec<[(GridId, NonZeroRegion); 8]> = SmallVec::new();
-		for &&(grid, chunk) in params {
-			let area = chunk_region(chunk);
-			if self.serves(grid) && self.negative_areas.entry(grid).or_default().insert(area) {
-				self.pending_mass_transfers.insert((grid, chunk));
-				lost_regions.push((grid, area));
+		let mut by_grid = SmallVec::<[(GridId, NonZeroRegion); 8]>::new();
+		by_grid.extend(params.iter().map(|&&(grid, chunk)| (grid, chunk_region(chunk))));
+		if by_grid.is_empty() { return; }
+		by_grid.sort_by_key(|(grid, _)| *grid);
+
+		let mut newly_lost = SmallVec::<[NonZeroRegion; 16]>::new();
+		for group in by_grid.chunk_by(|a, b| a.0 == b.0) {
+			let grid = group[0].0;
+			if !self.serves(grid) { continue; }
+			newly_lost.clear();
+			self.negative_areas.entry(grid).or_default().insert_batch_into(group.iter().map(|&(_, area)| area), &mut newly_lost);
+			if newly_lost.is_empty() { continue; }
+			for &area in &newly_lost {
+				self.pending_mass_transfers.insert((grid, chunk_of(area.min())));
 			}
-		}
-		if lost_regions.is_empty() { return; }
-		lost_regions.sort_by_key(|(grid, _)| *grid);
-		let mut regions: SmallVec<[NonZeroRegion; 8]> = SmallVec::new();
-		for chunk in lost_regions.chunk_by(|a, b| a.0 == b.0) {
-			let grid = chunk[0].0;
-			regions.clear();
-			regions.extend(chunk.iter().map(|&(_, region)| region));
-			self.mark_in_flight_dirty_regions(grid, &regions, tick);
+			self.mark_in_flight_dirty_regions(grid, &newly_lost, tick);
 		}
 	}
 

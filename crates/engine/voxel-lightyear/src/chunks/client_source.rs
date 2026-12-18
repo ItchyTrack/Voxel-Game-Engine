@@ -14,12 +14,12 @@ use bile_data::{
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
-use bile_tiles::TileIndex;
+use bile_tiles::{TileIndex, TileKeySet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tile_data::{chunk_of, chunk_origin, chunk_region};
 use voxel_data::{grid::GridId, voxels::Voxels};
-use voxel_sources::{ChunkData, VoxelData, VoxelRequest, chunk_ownership_tick};
+use voxel_sources::{ChunkData, ChunkKey, VoxelData, VoxelRequest, chunk_ownership_tick};
 use voxel_tasks::CancellationToken;
 
 use super::presence::{ClientPresenceEvent, ClientPresenceRegistry};
@@ -57,7 +57,7 @@ struct ClientChunkStream {
 
 #[derive(Component)]
 pub(super) struct ClientChunkSourceNode {
-	given_chunks: FxHashMap<GridId, FxHashSet<IVec3>>,
+	given_chunks: FxHashMap<GridId, TileKeySet<ChunkKey>>,
 	state: Arc<ClientChunkSourceState>,
 	streams: FxHashMap<StreamId, ClientVoxelStream>,
 	by_params: FxHashMap<VoxelRequest, FxHashSet<StreamId>>,
@@ -125,12 +125,12 @@ impl gather::ProducingNodeAPI<VoxelData> for ClientChunkSourceNode {
 			}
 			entry.insert(stream_id);
 
-			let excluded_chunks: HashSet<_> = self.given_chunks.get(&params.grid)
-				.into_iter()
-				.flatten()
-				.copied()
-				.filter(|&chunk| params.area.intersects(chunk_region(chunk)))
-				.collect();
+			let mut excluded_chunks = HashSet::new();
+			if let Some(given) = self.given_chunks.get(&params.grid) {
+				given.for_each_overlapping(params.area, |ChunkKey(chunk)| {
+					excluded_chunks.insert(chunk);
+				});
+			}
 			let chunk_span = chunk_of(params.area.max()) - chunk_of(params.area.min()) + IVec3::ONE;
 			let all_excluded = excluded_chunks.len() as i128
 				== i128::from(chunk_span.x) * i128::from(chunk_span.y) * i128::from(chunk_span.z);
@@ -201,7 +201,7 @@ impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| {
 			let (grid, chunk) = request.params;
-			(self.serves(grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
+			(self.serves(grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(ChunkKey(chunk)))).then_some(1.0)
 		}).collect()
 	}
 
@@ -252,19 +252,20 @@ impl SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 impl OwnershipFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
 		let tick = chunk_ownership_tick(ownership_params);
-		let mut lost_regions: SmallVec<[(GridId, NonZeroRegion); 8]> = SmallVec::new();
-		for &&(grid, chunk) in params {
-			if self.given_chunks.entry(grid).or_default().insert(chunk) {
-				lost_regions.push((grid, chunk_region(chunk)));
-			}
-		}
-		if lost_regions.is_empty() { return; }
-		lost_regions.sort_by_key(|(grid, _)| *grid);
-		let mut regions: SmallVec<[NonZeroRegion; 8]> = SmallVec::new();
-		for chunk in lost_regions.chunk_by(|a, b| a.0 == b.0) {
-			let grid = chunk[0].0;
+		let mut by_grid = SmallVec::<[(GridId, ChunkKey); 8]>::new();
+		by_grid.extend(params.iter().map(|&&(grid, chunk)| (grid, ChunkKey(chunk))));
+		if by_grid.is_empty() { return; }
+		by_grid.sort_by_key(|(grid, _)| *grid);
+
+		let mut newly_given = SmallVec::<[ChunkKey; 16]>::new();
+		let mut regions = SmallVec::<[NonZeroRegion; 8]>::new();
+		for group in by_grid.chunk_by(|a, b| a.0 == b.0) {
+			let grid = group[0].0;
+			newly_given.clear();
+			self.given_chunks.entry(grid).or_default().insert_batch_into(group.iter().map(|&(_, key)| key), &mut newly_given);
+			if newly_given.is_empty() { continue; }
 			regions.clear();
-			regions.extend(chunk.iter().map(|&(_, region)| region));
+			regions.extend(newly_given.iter().map(|&ChunkKey(chunk)| chunk_region(chunk)));
 			self.mark_in_flight_dirty_regions(grid, &regions, tick);
 		}
 	}

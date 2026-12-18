@@ -13,13 +13,13 @@ use bile_data::{
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
-use bile_tiles::TileIndex;
+use bile_tiles::{TileIndex, TileKeySet};
 use crossbeam_channel::{Receiver, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tile_data::{VoxelRegionResult, chunk_aligned, chunk_region};
 use voxel_data::{grid::GridId, voxels::{VoxelRef, Voxels}};
-use voxel_sources::{ChunkData, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
+use voxel_sources::{ChunkData, ChunkKey, VoxelData, VoxelRequest, VoxelSourcesPlugin, chunk_ownership_tick};
 use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use voxel_trees::sdf::Sdf;
 
@@ -86,7 +86,7 @@ struct SdfStream {
 #[derive(Component)]
 pub struct SdfSource {
 	bindings: FxHashMap<GridId, SdfGrid>,
-	given_chunks: FxHashMap<GridId, FxHashSet<IVec3>>,
+	given_chunks: FxHashMap<GridId, TileKeySet<ChunkKey>>,
 	next_chunk_request_id: u64,
 	chunk_requests: FxHashMap<(GridId, IVec3), SdfChunkRequest>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
@@ -260,13 +260,12 @@ impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
 
 			let guard = FinishGuard { stream_id, sender: self.sender.clone() };
 			let Some(active_region) = Self::active_region(&binding, params.area) else { continue; };
-			let negative_areas: Vec<NonZeroRegion> = self.given_chunks.get(&params.grid)
-				.into_iter()
-				.flatten()
-				.copied()
-				.map(chunk_region)
-				.filter(|area| area.intersects(active_region))
-				.collect();
+			let mut negative_areas = Vec::new();
+			if let Some(given) = self.given_chunks.get(&params.grid) {
+				given.for_each_overlapping(active_region, |ChunkKey(chunk)| {
+					negative_areas.push(chunk_region(chunk));
+				});
+			}
 			if negative_areas.iter().any(|neg| neg.contains_region(active_region)) {
 				continue;
 			}
@@ -331,7 +330,7 @@ impl SimpleFulfillerAPI<ChunkData> for SdfSource {
 	fn cost(&self, requests: &[Request<ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| {
 			let (grid, chunk) = request.params;
-			(self.bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(&chunk))).then_some(1.0)
+			(self.bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(ChunkKey(chunk)))).then_some(1.0)
 		}).collect()
 	}
 
@@ -387,19 +386,20 @@ impl SimpleFulfillerAPI<ChunkData> for SdfSource {
 impl OwnershipFulfillerAPI<ChunkData> for SdfSource {
 	fn lose_ownership(&mut self, ownership_params: &mut DynOwnershipFulfillerParams<ChunkData>, params: &[&(GridId, IVec3)]) {
 		let tick = chunk_ownership_tick(ownership_params);
-		let mut lost_regions: SmallVec<[(GridId, NonZeroRegion); 8]> = SmallVec::new();
-		for &&(grid, chunk) in params {
-			if self.given_chunks.entry(grid).or_default().insert(chunk) {
-				lost_regions.push((grid, chunk_region(chunk)));
-			}
-		}
-		if lost_regions.is_empty() { return; }
-		lost_regions.sort_by_key(|(grid, _)| *grid);
-		let mut regions: SmallVec<[NonZeroRegion; 8]> = SmallVec::new();
-		for chunk in lost_regions.chunk_by(|a, b| a.0 == b.0) {
-			let grid = chunk[0].0;
+		let mut by_grid = SmallVec::<[(GridId, ChunkKey); 8]>::new();
+		by_grid.extend(params.iter().map(|&&(grid, chunk)| (grid, ChunkKey(chunk))));
+		if by_grid.is_empty() { return; }
+		by_grid.sort_by_key(|(grid, _)| *grid);
+
+		let mut newly_given = SmallVec::<[ChunkKey; 16]>::new();
+		let mut regions = SmallVec::<[NonZeroRegion; 8]>::new();
+		for group in by_grid.chunk_by(|a, b| a.0 == b.0) {
+			let grid = group[0].0;
+			newly_given.clear();
+			self.given_chunks.entry(grid).or_default().insert_batch_into(group.iter().map(|&(_, key)| key), &mut newly_given);
+			if newly_given.is_empty() { continue; }
 			regions.clear();
-			regions.extend(chunk.iter().map(|&(_, region)| region));
+			regions.extend(newly_given.iter().map(|&ChunkKey(chunk)| chunk_region(chunk)));
 			self.mark_in_flight_dirty_regions(grid, &regions, tick);
 		}
 	}

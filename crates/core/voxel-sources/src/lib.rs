@@ -12,7 +12,7 @@ use bile_data::{
 use bile_tiles::TileDataPlugin;
 
 pub use crate::{
-	data::{ChunkData, ChunkStateTick, VoxelData, VoxelRegion, VoxelRequest, chunk_ownership_tick},
+	data::{ChunkData, ChunkKey, ChunkStateTick, VoxelData, VoxelRegion, VoxelRequest, chunk_ownership_tick},
 	gatherer::{Gathered, StreamGatherer},
 };
 
