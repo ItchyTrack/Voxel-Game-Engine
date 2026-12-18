@@ -11,7 +11,7 @@ use bile_math::NonZeroRegion;
 use bevy::ecs::component::ComponentIdFor;
 use bile_scene::NodeBounds;
 use bile_tiles::{TileInstances, TileKey};
-use tile_data::{CHUNK_SIZE, chunk_origin, chunk_region};
+use tile_data::{CHUNK_SIZE, chunk_region};
 use voxel_content::grid_store::GridStoreEditApi;
 use voxel_data::grid::{Grid, GridId};
 use voxel_data::voxels::{Voxel, VoxelType};
