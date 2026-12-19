@@ -4,7 +4,7 @@ use bevy::log::warn;
 use bevy::prelude::*;
 use bile_data::{
 	DirtyState, ParamId,
-	simple::api::{CancelArgs, DirtyDataArgs, PassDataArgs, Requester, SimpleRequesterAPI, StorageRequestArgs},
+	simple::api as simple_api,
 };
 use bile_scene::{NodeBounds, NodeBoundsData, SceneNodeId, SceneNodeIndex};
 use lightyear::prelude::{EventSender, NetworkingMetadata, PeerId, RemoteEvent};
@@ -38,14 +38,14 @@ pub(super) struct ServerPresenceNode {
 	ready: Vec<(ParamId, Option<NodeBounds>)>,
 }
 
-impl SimpleRequesterAPI<NodeBoundsData> for ServerPresenceNode {
-	fn pass_data(&mut self, passed: &[PassDataArgs<'_, NodeBoundsData>]) {
+impl simple_api::SimpleRequesterAPI<NodeBoundsData> for ServerPresenceNode {
+	fn pass_data(&mut self, passed: &[simple_api::PassDataArgs<'_, NodeBoundsData>]) {
 		for pass in passed {
 			self.ready.push((pass.param_id, *pass.data));
 		}
 	}
 
-	fn dirty_data(&mut self, _dirtied: &[DirtyDataArgs<'_, NodeBoundsData>]) {}
+	fn dirty_data(&mut self, _dirtied: &[simple_api::DirtyDataArgs<'_, NodeBoundsData>]) {}
 }
 
 pub(super) enum IncomingPresenceMessage {
@@ -65,7 +65,7 @@ pub(super) struct PendingPresenceLoads {
 	outgoing: VecDeque<OutgoingPresenceMessage>,
 }
 
-type PresenceRequester<'w, 's, 'a> = (Entity, &'a mut ServerPresenceNode, &'a mut Requester<'w, 's, NodeBoundsData>);
+type PresenceRequester<'w, 's, 'a> = (Entity, &'a mut ServerPresenceNode, &'a mut simple_api::Requester<'w, 's, NodeBoundsData>);
 
 impl PendingPresenceLoads {
 	fn request(&mut self, peer: PeerId, request: PresenceRequest, cancelled_out: &mut Vec<SceneNodeId>, requested_out: &mut Vec<SceneNodeId>) {
@@ -120,7 +120,7 @@ impl PendingPresenceLoads {
 				&& let Some(param_id) = self.param_ids.remove(&node)
 			{
 				self.by_param.remove(&param_id);
-				cancels.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
+				cancels.push(simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
 			}
 		}
 		if !cancels.is_empty() {
@@ -184,7 +184,7 @@ pub(super) fn update_presence(
 	node: Single<(Entity, &mut ServerPresenceNode)>,
 	scene_nodes: Res<SceneNodeIndex>,
 	grids: Query<Option<&ReplicateVoxelsRestriction>>,
-	mut requester: Requester<NodeBoundsData>,
+	mut requester: simple_api::Requester<NodeBoundsData>,
 	mut pending: ResMut<PendingPresenceLoads>,
 ) {
 	let (entity, mut node) = node.into_inner();
@@ -207,7 +207,7 @@ pub(super) fn update_presence(
 			&& let Some(param_id) = pending.param_ids.remove(&id)
 		{
 			pending.by_param.remove(&param_id);
-			cancels.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
+			cancels.push(simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
 		}
 	}
 	if !cancels.is_empty() {
@@ -223,8 +223,8 @@ pub(super) fn update_presence(
 		}
 		if !unique_ids.is_empty() {
 			let results = {
-				let unique_reqs: Vec<StorageRequestArgs<'_, NodeBoundsData>> = unique_ids.iter()
-					.map(|id| StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate })
+				let unique_reqs: Vec<simple_api::StorageRequestArgs<'_, NodeBoundsData>> = unique_ids.iter()
+					.map(|id| simple_api::StorageRequestArgs { params: id, allowed_tick: DirtyState::UpToDate })
 					.collect();
 				requester.request(entity, &unique_reqs)
 			};
@@ -254,7 +254,7 @@ pub(super) fn update_presence(
 		if pending.deliver(node_id, bounds, restriction) {
 			pending.param_ids.remove(&node_id);
 			pending.by_param.remove(&param_id);
-			delivered_cancels.push(CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
+			delivered_cancels.push(simple_api::CancelArgs { param_id, latest: DirtyState::UpToDate, oldest: None });
 		}
 	}
 	if !delivered_cancels.is_empty() {
@@ -293,7 +293,7 @@ pub(super) fn send_pending_presence(
 pub(super) fn cleanup_disconnected(
 	peer_metadata: Option<Res<NetworkingMetadata>>,
 	node: Single<(Entity, &mut ServerPresenceNode)>,
-	mut requester: Requester<NodeBoundsData>,
+	mut requester: simple_api::Requester<NodeBoundsData>,
 	mut pending: ResMut<PendingPresenceLoads>,
 ) {
 	let Some(peer_metadata) = peer_metadata else { return };

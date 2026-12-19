@@ -7,9 +7,9 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
 use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, ComponentData};
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, CostArgs, DataType, DirtyState, ParamId,
-	simple::{self, api::{CancelArgs, DirtyDataArgs, FulfillerAPI, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs}, diff::{BileRegisterDiff, DiffApplyArgs, DiffCostArgs}},
-	streaming::api::{DirtyDataArgs as StreamDirtyDataArgs, FinishArgs, PushArgs, Requester, RequesterAPI, SimpleRequesterAPI},
+	BileDataSchedule, BileDataSystemSet, DataType, DirtyState, ParamId,
+	simple::{api as simple_api, diff::{self as diff_api, BileRegisterDiff, DiffApplyArgs}},
+	streaming::api as streaming_api,
 };
 use bile_tiles::{BileTilesSchedule, BileTilesSystemSet, DesireForClass, RegisterTileBvh, RegisterTileClass, TileKey, TileSceneQuery};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -104,19 +104,19 @@ impl OccupancyTileNode {
 	}
 }
 
-impl SimpleFulfillerAPI<OccupancyTile> for OccupancyTileNode {
-	fn cost(&self, requests: &[CostArgs<'_, OccupancyTile>]) -> SmallVec<[Option<f32>; 4]> {
+impl simple_api::SimpleFulfillerAPI<OccupancyTile> for OccupancyTileNode {
+	fn cost(&self, requests: &[simple_api::CostArgs<'_, OccupancyTile>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, requests: &mut [Option<RequestArgs<OccupancyTile>>]) {
+	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<OccupancyTile>>]) {
 		for request in requests {
-			let Some(RequestArgs { param_id, params, .. }) = request.take() else { continue };
+			let Some(simple_api::RequestArgs { param_id, params, .. }) = request.take() else { continue };
 			self.events.push(OccupancyNodeEvent::Request(param_id, params));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[CancelArgs]) {
+	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
 		for cancel in cancels {
 			if cancel.latest != DirtyState::UpToDate || cancel.oldest.is_some() { continue; }
 			self.dirtied.retain(|&(d_param_id, _)| d_param_id != cancel.param_id);
@@ -125,8 +125,8 @@ impl SimpleFulfillerAPI<OccupancyTile> for OccupancyTileNode {
 	}
 }
 
-impl simple::diff::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
-	fn diff_cost(&self, requests: &[DiffCostArgs<'_, OccupancyTile>]) -> SmallVec<[Option<f32>; 4]> {
+impl diff_api::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
+	fn diff_cost(&self, requests: &[diff_api::CostArgs<'_, OccupancyTile>]) -> SmallVec<[Option<f32>; 4]> {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
@@ -146,21 +146,21 @@ impl simple::diff::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
 	}
 }
 
-impl SimpleRequesterAPI<VoxelData> for OccupancyTileNode {
-	fn push(&mut self, pushes: &mut [Option<PushArgs<VoxelData>>]) {
+impl streaming_api::SimpleRequesterAPI<VoxelData> for OccupancyTileNode {
+	fn push(&mut self, pushes: &mut [Option<streaming_api::PushArgs<VoxelData>>]) {
 		for push in pushes {
-			let Some(PushArgs { stream_id, param_id, dirty_state, data }) = push.take() else { continue };
+			let Some(streaming_api::PushArgs { stream_id, param_id, dirty_state, data }) = push.take() else { continue };
 			self.voxels.push_data(stream_id, param_id, dirty_state, data);
 		}
 	}
 
-	fn finish(&mut self, finishes: &[FinishArgs]) {
+	fn finish(&mut self, finishes: &[streaming_api::FinishArgs]) {
 		for finish in finishes {
 			self.voxels.finish_data(finish.stream_id, finish.param_id);
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[StreamDirtyDataArgs<'_, VoxelData>]) {
+	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, VoxelData>]) {
 		for dirty in dirtied {
 			self.voxels.dirty_data(dirty.param_id, dirty.diff);
 		}
@@ -169,8 +169,8 @@ impl SimpleRequesterAPI<VoxelData> for OccupancyTileNode {
 
 fn update_occupancy_tiles(
 	node: Single<(Entity, &mut OccupancyTileNode)>,
-	mut requester: Requester<VoxelData>,
-	mut passer: simple::api::DataPasser<OccupancyTile>,
+	mut requester: streaming_api::Requester<VoxelData>,
+	mut passer: simple_api::DataPasser<OccupancyTile>,
 ) {
 	let (entity, node) = node.into_inner();
 	let node = node.into_inner();
@@ -248,7 +248,7 @@ fn update_occupancy_tiles(
 		node.voxels.request_fresh(&mut requester, entity, &rebuild_requests);
 	}
 
-	let mut passes: SmallVec<[Option<StoragePassDataArgs<OccupancyTile>>; 8]> = SmallVec::new();
+	let mut passes: SmallVec<[Option<simple_api::StoragePassDataArgs<OccupancyTile>>; 8]> = SmallVec::new();
 	for tile in std::mem::take(&mut node.building) {
 		let Some(state) = node.tiles.get_mut(&tile) else { continue };
 		let Some(build) = &mut state.build else { continue };
@@ -258,7 +258,7 @@ fn update_occupancy_tiles(
 		};
 		state.build = None;
 		state.passed = true;
-		passes.push(Some(StoragePassDataArgs {
+		passes.push(Some(simple_api::StoragePassDataArgs {
 			fulfiller: entity,
 			param_id: state.param_id,
 			dirty_state: DirtyState::UpToDate,
@@ -272,14 +272,14 @@ fn update_occupancy_tiles(
 
 fn dirty_occupancy_tiles(
 	node: Single<&mut OccupancyTileNode>,
-	mut dirtier: simple::api::DataDirtier<OccupancyTile>,
+	mut dirtier: simple_api::DataDirtier<OccupancyTile>,
 ) {
 	let mut node = node.into_inner();
 	if node.dirtied.is_empty() { return; }
 	let tick = dirtier.current_tick();
 	let dirtied_items = std::mem::take(&mut node.dirtied);
-	let dirtied: SmallVec<[DirtyDataArgs<'_, OccupancyTile>; 8]> = dirtied_items.iter()
-		.map(|(param_id, edit)| DirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: edit.as_ref() })
+	let dirtied: SmallVec<[simple_api::DirtyDataArgs<'_, OccupancyTile>; 8]> = dirtied_items.iter()
+		.map(|(param_id, edit)| simple_api::DirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: edit.as_ref() })
 		.collect();
 	dirtier.mark_dirty(&dirtied);
 }
@@ -305,9 +305,9 @@ impl Plugin for VoxelQueryPlugin {
 		app.register_tile_class::<OccupancyTileClass>()
 			.register_tile_bvh::<With<OccupancyTileData>>()
 			.add_component_data::<OccupancyTile>()
-			.register_component_as::<dyn FulfillerAPI<OccupancyTile>, OccupancyTileNode>()
+			.register_component_as::<dyn simple_api::FulfillerAPI<OccupancyTile>, OccupancyTileNode>()
 			.register_diff_applier::<OccupancyTile, OccupancyTileNode>()
-			.register_component_as::<dyn RequesterAPI<VoxelData>, OccupancyTileNode>()
+			.register_component_as::<dyn streaming_api::RequesterAPI<VoxelData>, OccupancyTileNode>()
 			.add_systems(BileTilesSchedule, decide_occupancy_components.in_set(BileTilesSystemSet::UpdateWantedComponents))
 			.add_systems(BileDataSchedule, (
 				dirty_occupancy_tiles.in_set(BileDataSystemSet::PropagateDirty),

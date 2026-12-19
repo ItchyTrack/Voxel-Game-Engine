@@ -3,19 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use bevy::prelude::*;
-use bile_data::streaming::api::StreamId;
 use bile_data::{
-	BileDataSchedule, BileDataSystemSet, CostArgs, DirtyState, ParamId,
+	BileDataSchedule, BileDataSystemSet, DirtyState, ParamId,
 	cancel_range::in_cancel_range,
 	simple::{
-		self,
-		api::{CancelArgs as SimpleCancelArgs, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+		api as simple_api,
 		ownership::{
 			api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
 			storage::BileRegisterOwnershipFulfiller,
 		},
 	},
-	streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
+	streaming::{api as streaming_api, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
 use bile_tiles::{TileIndex, TileKeySet};
@@ -45,10 +43,10 @@ pub trait VoxMaterialVoxel: VoxelType {
 }
 
 enum VoxMessage {
-	Voxels(StreamId, VoxelRegionResult),
-	Finished(StreamId),
+	Voxels(streaming_api::StreamId, VoxelRegionResult),
+	Finished(streaming_api::StreamId),
 	Chunk((GridId, IVec3), u64, Option<Arc<Voxels>>),
-	Bounds(StreamId, SceneNodeId, Option<NonZeroRegion>),
+	Bounds(streaming_api::StreamId, SceneNodeId, Option<NonZeroRegion>),
 }
 
 struct VoxChunkRequest {
@@ -58,7 +56,7 @@ struct VoxChunkRequest {
 }
 
 struct VoxFinishGuard {
-	stream_id: StreamId,
+	stream_id: streaming_api::StreamId,
 	sender: Sender<VoxMessage>,
 }
 
@@ -97,16 +95,16 @@ pub struct VoxFileSource<T: VoxMaterialVoxel> {
 	pending_mass_removals: Vec<(GridId, MassProperties)>,
 	sender: Sender<VoxMessage>,
 	receiver: Receiver<VoxMessage>,
-	streams: FxHashMap<StreamId, VoxStream>,
+	streams: FxHashMap<streaming_api::StreamId, VoxStream>,
 	voxel_param_ids: FxHashMap<VoxelRequest, ParamId>,
-	voxel_by_param: FxHashMap<ParamId, (VoxelRequest, SmallVec<[StreamId; 1]>)>,
+	voxel_by_param: FxHashMap<ParamId, (VoxelRequest, SmallVec<[streaming_api::StreamId; 1]>)>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
-	immediate_finishes: Vec<StreamId>,
-	pending_bounds: Vec<(StreamId, SceneNodeId, ParamId, DirtyState)>,
-	bounds_streams: FxHashMap<StreamId, (SceneNodeId, ParamId, DirtyState, CancellationToken)>,
-	active_mass: FxHashMap<GridId, (ParamId, SmallVec<[(StreamId, DirtyState); 1]>)>,
+	immediate_finishes: Vec<streaming_api::StreamId>,
+	pending_bounds: Vec<(streaming_api::StreamId, SceneNodeId, ParamId, DirtyState)>,
+	bounds_streams: FxHashMap<streaming_api::StreamId, (SceneNodeId, ParamId, DirtyState, CancellationToken)>,
+	active_mass: FxHashMap<GridId, (ParamId, SmallVec<[(streaming_api::StreamId, DirtyState); 1]>)>,
 	mass_by_param: FxHashMap<ParamId, GridId>,
-	pending_mass: Vec<(StreamId, GridId)>,
+	pending_mass: Vec<(streaming_api::StreamId, GridId)>,
 }
 
 pub struct VoxFileSourcePlugin<T: VoxMaterialVoxel>(PhantomData<fn() -> T>);
@@ -408,7 +406,7 @@ impl<T: VoxMaterialVoxel> VoxFileSourceInner<T> {
 }
 
 impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<T> {
-	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<VoxelData>]) {
 		let mut added_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 		for req in requests {
 			let stream_id = req.stream_id;
@@ -488,9 +486,9 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		let mut removed_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
-		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some((_, streams)) = self.voxel_by_param.get_mut(&param_id) else { continue };
 			streams.retain(|stream_id| {
 				let cancel = self.streams.get(stream_id).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest));
@@ -520,8 +518,8 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<VoxelData> for VoxFileSource<
 	}
 }
 
-impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
-	fn cost(&self, requests: &[CostArgs<'_, ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+impl<T: VoxMaterialVoxel> simple_api::SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
+	fn cost(&self, requests: &[simple_api::CostArgs<'_, ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
 		let bindings = self.inner.bindings.read().unwrap();
 		requests.iter().map(|request| {
 			let &(grid, chunk) = request.params;
@@ -529,9 +527,9 @@ impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
 		}).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<RequestArgs<ChunkData>>]) {
+	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<ChunkData>>]) {
 		for request in requests {
-			let Some(RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
+			let Some(simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
 			self.chunk_by_param.insert(param_id, (grid, chunk));
 			let active = self.active_chunks.entry((grid, chunk)).or_insert_with(|| ChunkActiveState {
 				param_id,
@@ -569,8 +567,8 @@ impl<T: VoxMaterialVoxel> SimpleFulfillerAPI<ChunkData> for VoxFileSource<T> {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[SimpleCancelArgs]) {
-		for &SimpleCancelArgs { param_id, latest, oldest } in cancels {
+	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
+		for &simple_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some(&key) = self.chunk_by_param.get(&param_id) else { continue };
 			if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
 				self.immediate_chunk_passes.retain(|&(pending, _)| pending != key);
@@ -624,14 +622,14 @@ impl<T: VoxMaterialVoxel> OwnershipFulfillerAPI<ChunkData> for VoxFileSource<T> 
 }
 
 impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<NodeBoundsParts> for VoxFileSource<T> {
-	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<NodeBoundsParts>]) {
 		for req in requests {
 			self.pending_bounds.push((req.stream_id, req.params, req.param_id, req.allowed_tick));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
-		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
 			self.pending_bounds.retain(|&(_, _, pending_param_id, allowed_tick)| pending_param_id != param_id || !in_cancel_range(allowed_tick, latest, oldest));
 			let cancelled: Vec<_> = self.bounds_streams.iter()
 				.filter(|(_, (_, stream_param_id, allowed_tick, _))| *stream_param_id == param_id && in_cancel_range(*allowed_tick, latest, oldest))
@@ -647,7 +645,7 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<NodeBoundsParts> for VoxFileS
 }
 
 impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<GridMassParts> for VoxFileSource<T> {
-	fn request(&mut self, requests: &[StreamRequestArgs<GridMassParts>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<GridMassParts>]) {
 		for req in requests {
 			self.mass_by_param.insert(req.param_id, req.params);
 			self.active_mass.entry(req.params)
@@ -657,8 +655,8 @@ impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<GridMassParts> for VoxFileSou
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
-		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some(&grid) = self.mass_by_param.get(&param_id) else { continue };
 			if let Some((_, streams)) = self.active_mass.get_mut(&grid) {
 				streams.retain(|&mut (stream_id, allowed_tick)| {
@@ -715,8 +713,8 @@ fn dirty_vox_source<T: VoxMaterialVoxel>(
 		})
 		.collect();
 	if !mass_dirties.is_empty() {
-		let dirtied: SmallVec<[StreamDirtyDataArgs<'_, GridMassParts>; 8]> = mass_dirties.iter()
-			.map(|(param_id, delta)| StreamDirtyDataArgs { param_id: *param_id, last_clean_tick: mass_tick, diff: Some(delta) })
+		let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, GridMassParts>; 8]> = mass_dirties.iter()
+			.map(|(param_id, delta)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick: mass_tick, diff: Some(delta) })
 			.collect();
 		mass.mark_dirty(&dirtied);
 	}
@@ -742,14 +740,14 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 	scene_nodes: Res<SceneNodeIndex>,
 	readers: Res<VoxelMassReaders>,
 	mut voxels: gather::DataPasser<VoxelData>,
-	mut chunks: simple::api::DataPasser<ChunkData>,
+	mut chunks: simple_api::DataPasser<ChunkData>,
 	mut bounds: gather::DataPasser<NodeBoundsParts>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
-	let mut bound_pushes: SmallVec<[(StreamId, NonZeroRegion); 8]> = SmallVec::new();
-	let mut bound_finishes: SmallVec<[StreamId; 8]> = SmallVec::new();
+	let mut bound_pushes: SmallVec<[(streaming_api::StreamId, NonZeroRegion); 8]> = SmallVec::new();
+	let mut bound_finishes: SmallVec<[streaming_api::StreamId; 8]> = SmallVec::new();
 	for (stream_id, node_id, param_id, allowed_tick) in std::mem::take(&mut node.pending_bounds) {
 		let Some(binding) = scene_nodes.entity(node_id).and_then(|grid| node.inner.binding(grid)) else {
 			bound_finishes.push(stream_id);
@@ -805,13 +803,13 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 		.into_iter()
 		.map(|stream_id| GatherFinishArgs { source_entity: entity, stream_id })
 		.collect();
-	let mut chunk_passes: SmallVec<[Option<StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
+	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		finish_vox_chunk_transfer(node, &readers, params.0, params.1, &data);
 		let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 		active.delivered = true;
 		active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-		chunk_passes.push(Some(StoragePassDataArgs {
+		chunk_passes.push(Some(simple_api::StoragePassDataArgs {
 			fulfiller: entity,
 			param_id: active.param_id,
 			dirty_state: DirtyState::UpToDate,
@@ -842,7 +840,7 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 					let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 					active.delivered = true;
 					active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-					chunk_passes.push(Some(StoragePassDataArgs {
+					chunk_passes.push(Some(simple_api::StoragePassDataArgs {
 						fulfiller: entity,
 						param_id: active.param_id,
 						dirty_state: DirtyState::UpToDate,

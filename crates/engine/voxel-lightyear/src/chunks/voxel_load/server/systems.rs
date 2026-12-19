@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use bile_data::streaming::api::Requester;
+use bile_data::streaming::api as streaming_api;
 use lightyear::prelude::{EventSender, NetworkingMetadata, RemoteEvent};
 use voxel_sources::VoxelData;
 
@@ -39,7 +39,7 @@ pub(crate) fn receive_voxel_load_retry(
 
 pub(crate) fn update_voxel_loads(
 	node: Single<(Entity, &mut ServerVoxelLoadNode)>,
-	mut requester: Requester<VoxelData>,
+	mut requester: streaming_api::Requester<VoxelData>,
 	mut pending: ResMut<PendingVoxelLoads>,
 ) {
 	let (entity, mut node) = node.into_inner();
@@ -79,7 +79,7 @@ pub(crate) fn send_pending_voxel_load_responses(
 pub(crate) fn cleanup_disconnected_requests(
 	peer_metadata: Option<Res<NetworkingMetadata>>,
 	node: Single<(Entity, &mut ServerVoxelLoadNode)>,
-	mut requester: Requester<VoxelData>,
+	mut requester: streaming_api::Requester<VoxelData>,
 	mut pending: ResMut<PendingVoxelLoads>,
 ) {
 	let Some(peer_metadata) = peer_metadata else { return };

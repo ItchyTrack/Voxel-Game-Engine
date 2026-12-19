@@ -20,8 +20,8 @@ use bevy_trait_query::RegisterExt;
 use bile_components::{AddComponentData, WantCommands};
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet,
-	simple::api::FulfillerAPI,
-	streaming::{api::RequesterAPI, storage::BileAddStreamingStorage},
+	simple::api as simple_api,
+	streaming::{api as streaming_api, storage::BileAddStreamingStorage},
 };
 use voxel_data::{body::Body, grid::Grid};
 
@@ -61,8 +61,8 @@ impl Plugin for VoxelMassPlugin {
 			.init_resource::<GridEditMassReaders>()
 			.add_streaming_storage::<GridMassParts>()
 			.add_component_data::<GridMass>()
-			.register_component_as::<dyn FulfillerAPI<GridMass>, GridMassNode>()
-			.register_component_as::<dyn RequesterAPI<GridMassParts>, GridMassNode>()
+			.register_component_as::<dyn simple_api::FulfillerAPI<GridMass>, GridMassNode>()
+			.register_component_as::<dyn streaming_api::RequesterAPI<GridMassParts>, GridMassNode>()
 			.add_observer(want_grid_mass)
 			.add_systems(BileDataSchedule, (
 				grid::dirty_grid_masses.in_set(BileDataSystemSet::PropagateDirty),

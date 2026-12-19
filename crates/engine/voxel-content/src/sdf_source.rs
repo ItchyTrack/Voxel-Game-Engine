@@ -3,13 +3,12 @@ use std::sync::Arc;
 use bevy::prelude::*;
 use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DirtyState, ParamId, cancel_range::in_cancel_range, simple::{
-		self,
-		api::{CancelArgs as SimpleCancelArgs, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+		api as simple_api,
 		ownership::{
 			api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
 			storage::BileRegisterOwnershipFulfiller,
 		},
-	}, streaming::{api::{CancelArgs as StreamCancelArgs, StreamId, StreamRequestArgs}, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
+	}, streaming::{api as streaming_api, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
@@ -52,8 +51,8 @@ impl Default for SdfSourceOptions {
 }
 
 enum SdfMessage {
-	Voxels(StreamId, VoxelRegionResult),
-	Finished(StreamId),
+	Voxels(streaming_api::StreamId, VoxelRegionResult),
+	Finished(streaming_api::StreamId),
 	Chunk((GridId, IVec3), u64, Option<Arc<Voxels>>),
 }
 
@@ -64,7 +63,7 @@ struct SdfChunkRequest {
 }
 
 struct FinishGuard {
-	stream_id: StreamId,
+	stream_id: streaming_api::StreamId,
 	sender: Sender<SdfMessage>,
 }
 
@@ -99,12 +98,12 @@ pub struct SdfSource {
 	immediate_chunk_passes: Vec<((GridId, IVec3), Option<Arc<Voxels>>)>,
 	sender: Sender<SdfMessage>,
 	receiver: Receiver<SdfMessage>,
-	streams: FxHashMap<StreamId, SdfStream>,
+	streams: FxHashMap<streaming_api::StreamId, SdfStream>,
 	voxel_param_ids: FxHashMap<VoxelRequest, ParamId>,
-	voxel_by_param: FxHashMap<ParamId, (VoxelRequest, SmallVec<[StreamId; 1]>)>,
+	voxel_by_param: FxHashMap<ParamId, (VoxelRequest, SmallVec<[streaming_api::StreamId; 1]>)>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
-	immediate_finishes: Vec<StreamId>,
-	pending_bounds: Vec<(StreamId, SceneNodeId, ParamId, DirtyState)>,
+	immediate_finishes: Vec<streaming_api::StreamId>,
+	pending_bounds: Vec<(streaming_api::StreamId, SceneNodeId, ParamId, DirtyState)>,
 }
 
 #[derive(Default)]
@@ -248,7 +247,7 @@ fn build_sdf_region(
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
-	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<VoxelData>]) {
 		let mut added_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 		for req in requests {
 			let stream_id = req.stream_id;
@@ -310,9 +309,9 @@ impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		let mut removed_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
-		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some((_, streams)) = self.voxel_by_param.get_mut(&param_id) else { continue };
 			streams.retain(|stream_id| {
 				let cancel = self.streams.get(stream_id).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest));
@@ -342,17 +341,17 @@ impl gather::ProducingNodeAPI<VoxelData> for SdfSource {
 	}
 }
 
-impl SimpleFulfillerAPI<ChunkData> for SdfSource {
-	fn cost(&self, requests: &[CostArgs<'_, ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+impl simple_api::SimpleFulfillerAPI<ChunkData> for SdfSource {
+	fn cost(&self, requests: &[simple_api::CostArgs<'_, ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| {
 			let &(grid, chunk) = request.params;
 			(self.bindings.contains_key(&grid) && self.given_chunks.get(&grid).is_none_or(|chunks| !chunks.contains(ChunkKey(chunk)))).then_some(1.0)
 		}).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<RequestArgs<ChunkData>>]) {
+	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<ChunkData>>]) {
 		for request in requests {
-			let Some(RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
+			let Some(simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
 			self.chunk_by_param.insert(param_id, (grid, chunk));
 			let active = self.active_chunks.entry((grid, chunk)).or_insert_with(|| ChunkActiveState {
 				param_id,
@@ -390,8 +389,8 @@ impl SimpleFulfillerAPI<ChunkData> for SdfSource {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[SimpleCancelArgs]) {
-		for &SimpleCancelArgs { param_id, latest, oldest } in cancels {
+	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
+		for &simple_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some(&key) = self.chunk_by_param.get(&param_id) else { continue };
 			if in_cancel_range(DirtyState::UpToDate, latest, oldest) {
 				self.immediate_chunk_passes.retain(|&(pending, _)| pending != key);
@@ -442,14 +441,14 @@ impl OwnershipFulfillerAPI<ChunkData> for SdfSource {
 }
 
 impl gather::ProducingNodeAPI<NodeBoundsParts> for SdfSource {
-	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<NodeBoundsParts>]) {
 		for req in requests {
 			self.pending_bounds.push((req.stream_id, req.params, req.param_id, req.allowed_tick));
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
-		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
 			self.pending_bounds.retain(|&(_, _, pending_param_id, allowed_tick)| pending_param_id != param_id || !in_cancel_range(allowed_tick, latest, oldest));
 		}
 	}
@@ -473,7 +472,7 @@ fn pass_sdf_data(
 	node: Single<(Entity, &mut SdfSource)>,
 	scene_nodes: Res<SceneNodeIndex>,
 	mut voxels: gather::DataPasser<VoxelData>,
-	mut chunks: simple::api::DataPasser<ChunkData>,
+	mut chunks: simple_api::DataPasser<ChunkData>,
 	mut bounds: gather::DataPasser<NodeBoundsParts>,
 ) {
 	let (entity, mut node) = node.into_inner();
@@ -510,12 +509,12 @@ fn pass_sdf_data(
 		.into_iter()
 		.map(|stream_id| GatherFinishArgs { source_entity: entity, stream_id })
 		.collect();
-	let mut chunk_passes: SmallVec<[Option<StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
+	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 		active.delivered = true;
 		active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-		chunk_passes.push(Some(StoragePassDataArgs {
+		chunk_passes.push(Some(simple_api::StoragePassDataArgs {
 			fulfiller: entity,
 			param_id: active.param_id,
 			dirty_state: DirtyState::UpToDate,
@@ -545,7 +544,7 @@ fn pass_sdf_data(
 					let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 					active.delivered = true;
 					active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-					chunk_passes.push(Some(StoragePassDataArgs {
+					chunk_passes.push(Some(simple_api::StoragePassDataArgs {
 						fulfiller: entity,
 						param_id: active.param_id,
 						dirty_state: DirtyState::UpToDate,

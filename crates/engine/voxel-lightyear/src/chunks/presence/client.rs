@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 
 use bevy::log::warn;
 use bevy::prelude::*;
-use bile_data::streaming::api::StreamId;
+use bile_data::streaming::api as streaming_api;
 use bile_math::NonZeroRegion;
 use bile_scene::SceneNodeId;
 use lightyear::prelude::{Client, EventSender, RemoteEvent};
@@ -13,12 +13,12 @@ use crate::chunks::client_source::ClientChunkSource;
 use crate::chunks::request_id::{NetworkRequestId, NetworkRequestIdAllocator};
 
 pub(crate) enum ClientPresenceEvent {
-	Region(StreamId, NonZeroRegion),
-	Finished(StreamId),
+	Region(streaming_api::StreamId, NonZeroRegion),
+	Finished(streaming_api::StreamId),
 }
 
 struct PendingPresence {
-	stream_id: StreamId,
+	stream_id: streaming_api::StreamId,
 	node: SceneNodeId,
 	cancellation: CancellationToken,
 }
@@ -35,7 +35,7 @@ pub(crate) struct ClientPresenceRegistry {
 impl ClientPresenceRegistry {
 	pub(crate) fn request(
 		&mut self,
-		stream_id: StreamId,
+		stream_id: streaming_api::StreamId,
 		cancellation: CancellationToken,
 		node: SceneNodeId,
 	) {

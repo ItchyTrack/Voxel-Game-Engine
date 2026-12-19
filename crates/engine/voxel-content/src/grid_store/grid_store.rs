@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bevy::math::{IVec3, UVec3};
-use bile_data::streaming::api::StreamId;
+use bile_data::streaming::api as streaming_api;
 use bile_math::NonZeroRegion;
 use bile_tiles::TileIndex;
 use crossbeam_channel::Sender;
@@ -77,7 +77,7 @@ impl StoredChunk {
 }
 
 pub(crate) struct ServingRequest {
-	pub(crate) stream_id: StreamId,
+	pub(crate) stream_id: streaming_api::StreamId,
 	pub(crate) sender: Sender<StoreMessage>,
 	pub(crate) cancellation: CancellationToken,
 	pub(crate) chunks: Vec<(IVec3, Option<Arc<ChunkVersion>>)>,

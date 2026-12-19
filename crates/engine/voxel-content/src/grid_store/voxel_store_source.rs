@@ -2,11 +2,10 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use bile_data::{
-	CostArgs, DirtyState, ParamId, cancel_range::in_cancel_range, simple::{
-		self,
-		api::{CancelArgs as SimpleCancelArgs, DirtyDataArgs as SimpleDirtyDataArgs, RequestArgs, SimpleFulfillerAPI, StoragePassDataArgs},
+	DirtyState, ParamId, cancel_range::in_cancel_range, simple::{
+		api as simple_api,
 		ownership::api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
-	}, streaming::{api::{CancelArgs as StreamCancelArgs, DirtyDataArgs as StreamDirtyDataArgs, StreamId, StreamRequestArgs}, gather::{self, GatherFinishArgs, GatherPushArgs}},
+	}, streaming::{api as streaming_api, gather::{self, GatherFinishArgs, GatherPushArgs}},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBounds, NodeBoundsParts, SceneNodeId, SceneNodeIndex};
@@ -26,13 +25,13 @@ use voxel_tasks::{AsyncPriorityTaskPool, CancellationToken};
 use super::grid_store::{ChunkOwnership, ChunkVersion, GridStore, ServingRequest, chunk_mass};
 
 pub(crate) enum StoreMessage {
-	Voxels(StreamId, VoxelRegionResult),
-	Finished(StreamId),
+	Voxels(streaming_api::StreamId, VoxelRegionResult),
+	Finished(streaming_api::StreamId),
 	Chunk((GridId, IVec3), u64, Option<Arc<Voxels>>),
 }
 
 struct StoreFinishGuard {
-	stream_id: StreamId,
+	stream_id: streaming_api::StreamId,
 	sender: Sender<StoreMessage>,
 }
 
@@ -82,24 +81,24 @@ pub struct VoxelStoreSource {
 	mass_readers: VoxelMassReaders,
 	sender: Sender<StoreMessage>,
 	receiver: Receiver<StoreMessage>,
-	streams: FxHashMap<StreamId, StoreStream>,
+	streams: FxHashMap<streaming_api::StreamId, StoreStream>,
 	voxel_param_ids: FxHashMap<VoxelRequest, ParamId>,
-	voxel_by_param: FxHashMap<ParamId, (VoxelRequest, SmallVec<[StreamId; 1]>)>,
+	voxel_by_param: FxHashMap<ParamId, (VoxelRequest, SmallVec<[streaming_api::StreamId; 1]>)>,
 	requests: FxHashMap<GridId, TileIndex<VoxelRequest>>,
-	immediate_finishes: Vec<StreamId>,
+	immediate_finishes: Vec<streaming_api::StreamId>,
 	next_chunk_request_id: u64,
 	chunk_requests: FxHashMap<(GridId, IVec3), ChunkRequestState>,
 	waiting_chunk_requests: FxHashMap<(GridId, IVec3), Vec<DirtyState>>,
 	active_chunks: FxHashMap<(GridId, IVec3), ChunkActiveState>,
 	chunk_by_param: FxHashMap<ParamId, (GridId, IVec3)>,
 	immediate_chunk_passes: Vec<((GridId, IVec3), DirtyState, Option<Arc<Voxels>>)>,
-	active_bounds: FxHashMap<SceneNodeId, (ParamId, SmallVec<[(StreamId, DirtyState); 1]>)>,
+	active_bounds: FxHashMap<SceneNodeId, (ParamId, SmallVec<[(streaming_api::StreamId, DirtyState); 1]>)>,
 	bounds_by_param: FxHashMap<ParamId, SceneNodeId>,
-	pending_bounds: Vec<(StreamId, SceneNodeId)>,
+	pending_bounds: Vec<(streaming_api::StreamId, SceneNodeId)>,
 	reported_bounds: FxHashMap<GridId, NonZeroRegion>,
-	active_mass: FxHashMap<GridId, (ParamId, SmallVec<[(StreamId, DirtyState); 1]>)>,
+	active_mass: FxHashMap<GridId, (ParamId, SmallVec<[(streaming_api::StreamId, DirtyState); 1]>)>,
 	mass_by_param: FxHashMap<ParamId, GridId>,
-	pending_mass: Vec<(StreamId, GridId)>,
+	pending_mass: Vec<(streaming_api::StreamId, GridId)>,
 }
 
 impl VoxelStoreSource {
@@ -310,7 +309,7 @@ fn dispatch(request: ServingRequest) {
 }
 
 impl gather::ProducingNodeAPI<VoxelData> for VoxelStoreSource {
-	fn request(&mut self, requests: &[StreamRequestArgs<VoxelData>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<VoxelData>]) {
 		let mut added_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
 		for req in requests {
 			let stream_id = req.stream_id;
@@ -371,9 +370,9 @@ impl gather::ProducingNodeAPI<VoxelData> for VoxelStoreSource {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
 		let mut removed_requests: SmallVec<[VoxelRequest; 8]> = SmallVec::new();
-		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some((_, streams)) = self.voxel_by_param.get_mut(&param_id) else { continue };
 			streams.retain(|stream_id| {
 				let cancel = self.streams.get(stream_id).is_some_and(|stream| in_cancel_range(stream.allowed_tick, latest, oldest));
@@ -405,17 +404,17 @@ impl gather::ProducingNodeAPI<VoxelData> for VoxelStoreSource {
 	}
 }
 
-impl SimpleFulfillerAPI<ChunkData> for VoxelStoreSource {
-	fn cost(&self, requests: &[CostArgs<'_, ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
+impl simple_api::SimpleFulfillerAPI<ChunkData> for VoxelStoreSource {
+	fn cost(&self, requests: &[simple_api::CostArgs<'_, ChunkData>]) -> SmallVec<[Option<f32>; 4]> {
 		requests.iter().map(|request| {
 			let &(grid, chunk) = request.params;
 			(self.chunk_ownership(grid, chunk) != ChunkOwnership::Unowned).then_some(1.0)
 		}).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<RequestArgs<ChunkData>>]) {
+	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<ChunkData>>]) {
 		for request in requests {
-			let Some(RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
+			let Some(simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
 			self.chunk_by_param.insert(param_id, (grid, chunk));
 			let active = self.active_chunks.entry((grid, chunk)).or_insert_with(|| ChunkActiveState {
 				param_id,
@@ -441,8 +440,8 @@ impl SimpleFulfillerAPI<ChunkData> for VoxelStoreSource {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[SimpleCancelArgs]) {
-		for &SimpleCancelArgs { param_id, latest, oldest } in cancels {
+	fn cancel(&mut self, cancels: &[simple_api::CancelArgs]) {
+		for &simple_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some(&key) = self.chunk_by_param.get(&param_id) else { continue };
 			if let Some(waiting) = self.waiting_chunk_requests.get_mut(&key) {
 				waiting.retain(|&allowed_tick| !in_cancel_range(allowed_tick, latest, oldest));
@@ -520,7 +519,7 @@ impl OwnershipFulfillerAPI<ChunkData> for VoxelStoreSource {
 }
 
 impl gather::ProducingNodeAPI<NodeBoundsParts> for VoxelStoreSource {
-	fn request(&mut self, requests: &[StreamRequestArgs<NodeBoundsParts>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<NodeBoundsParts>]) {
 		for req in requests {
 			self.bounds_by_param.insert(req.param_id, req.params);
 			self.active_bounds.entry(req.params)
@@ -530,8 +529,8 @@ impl gather::ProducingNodeAPI<NodeBoundsParts> for VoxelStoreSource {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
-		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some(&id) = self.bounds_by_param.get(&param_id) else { continue };
 			if let Some((_, streams)) = self.active_bounds.get_mut(&id) {
 				streams.retain(|&mut (stream_id, allowed_tick)| {
@@ -551,7 +550,7 @@ impl gather::ProducingNodeAPI<NodeBoundsParts> for VoxelStoreSource {
 }
 
 impl gather::ProducingNodeAPI<GridMassParts> for VoxelStoreSource {
-	fn request(&mut self, requests: &[StreamRequestArgs<GridMassParts>]) {
+	fn request(&mut self, requests: &[streaming_api::RequestArgs<GridMassParts>]) {
 		for req in requests {
 			self.mass_by_param.insert(req.param_id, req.params);
 			self.active_mass.entry(req.params)
@@ -561,8 +560,8 @@ impl gather::ProducingNodeAPI<GridMassParts> for VoxelStoreSource {
 		}
 	}
 
-	fn cancel(&mut self, cancels: &[StreamCancelArgs]) {
-		for &StreamCancelArgs { param_id, latest, oldest } in cancels {
+	fn cancel(&mut self, cancels: &[streaming_api::CancelArgs]) {
+		for &streaming_api::CancelArgs { param_id, latest, oldest } in cancels {
 			let Some(&grid) = self.mass_by_param.get(&param_id) else { continue };
 			if let Some((_, streams)) = self.active_mass.get_mut(&grid) {
 				streams.retain(|&mut (stream_id, allowed_tick)| {
@@ -586,7 +585,7 @@ pub(crate) fn dirty_store_edits(
 	store: Single<&mut VoxelStoreSource>,
 	scene_nodes: Res<SceneNodeIndex>,
 	mut voxels: gather::DataDirtier<VoxelData>,
-	mut chunks: simple::api::DataDirtier<ChunkData>,
+	mut chunks: simple_api::DataDirtier<ChunkData>,
 	mut bounds: gather::DataDirtier<NodeBoundsParts>,
 	mut mass: gather::DataDirtier<GridMassParts>,
 ) {
@@ -595,10 +594,10 @@ pub(crate) fn dirty_store_edits(
 	let mass_tick = mass.current_tick();
 	let mass_deltas = std::mem::take(&mut store.mass_deltas);
 	if !mass_deltas.is_empty() {
-		let dirtied: SmallVec<[StreamDirtyDataArgs<'_, GridMassParts>; 8]> = mass_deltas.iter()
+		let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, GridMassParts>; 8]> = mass_deltas.iter()
 			.filter_map(|(grid, delta)| {
 				let &(param_id, _) = store.active_mass.get(grid)?;
-				Some(StreamDirtyDataArgs { param_id, last_clean_tick: mass_tick, diff: Some(delta) })
+				Some(streaming_api::DirtyDataArgs { param_id, last_clean_tick: mass_tick, diff: Some(delta) })
 			})
 			.collect();
 		if !dirtied.is_empty() {
@@ -660,20 +659,20 @@ pub(crate) fn dirty_store_edits(
 		}
 	}
 	if !voxel_dirties.is_empty() {
-		let dirtied: SmallVec<[StreamDirtyDataArgs<'_, VoxelData>; 8]> = voxel_dirties.iter()
-			.map(|(param_id, edit)| StreamDirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: Some(edit) })
+		let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, VoxelData>; 8]> = voxel_dirties.iter()
+			.map(|(param_id, edit)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: Some(edit) })
 			.collect();
 		voxels.mark_dirty(&dirtied);
 	}
 	if !chunk_dirties.is_empty() {
-		let dirtied: SmallVec<[SimpleDirtyDataArgs<'_, ChunkData>; 8]> = chunk_dirties.iter()
-			.map(|(param_id, edit)| SimpleDirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: Some(edit) })
+		let dirtied: SmallVec<[simple_api::DirtyDataArgs<'_, ChunkData>; 8]> = chunk_dirties.iter()
+			.map(|(param_id, edit)| simple_api::DirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: Some(edit) })
 			.collect();
 		chunks.mark_dirty(&dirtied);
 	}
 	if !bounds_dirties.is_empty() {
-		let dirtied: SmallVec<[StreamDirtyDataArgs<'_, NodeBoundsParts>; 8]> = bounds_dirties.iter()
-			.map(|(param_id, region)| StreamDirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: Some(region) })
+		let dirtied: SmallVec<[streaming_api::DirtyDataArgs<'_, NodeBoundsParts>; 8]> = bounds_dirties.iter()
+			.map(|(param_id, region)| streaming_api::DirtyDataArgs { param_id: *param_id, last_clean_tick: tick, diff: Some(region) })
 			.collect();
 		bounds.mark_dirty(&dirtied);
 	}
@@ -683,7 +682,7 @@ pub(crate) fn pass_store_data(
 	store: Single<(Entity, &mut VoxelStoreSource)>,
 	scene_nodes: Res<SceneNodeIndex>,
 	mut voxels: gather::DataPasser<VoxelData>,
-	mut chunks: simple::api::DataPasser<ChunkData>,
+	mut chunks: simple_api::DataPasser<ChunkData>,
 	mut bounds: gather::DataPasser<NodeBoundsParts>,
 	mut mass: gather::DataPasser<GridMassParts>,
 ) {
@@ -742,7 +741,7 @@ pub(crate) fn pass_store_data(
 
 	let mut voxel_pushes: SmallVec<[Option<GatherPushArgs<VoxelData>>; 8]> = SmallVec::new();
 	let mut voxel_finishes: SmallVec<[GatherFinishArgs; 8]> = SmallVec::new();
-	let mut chunk_passes: SmallVec<[Option<StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
+	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
 
 	for stream_id in std::mem::take(&mut store.immediate_finishes) {
 		let Some(stream) = store.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
@@ -753,7 +752,7 @@ pub(crate) fn pass_store_data(
 		let Some(active) = store.active_chunks.get_mut(&params) else { continue };
 		active.delivered = true;
 		active.waiting.retain(|&mut w| w > dirty_state);
-		chunk_passes.push(Some(StoragePassDataArgs {
+		chunk_passes.push(Some(simple_api::StoragePassDataArgs {
 			fulfiller: entity,
 			param_id: active.param_id,
 			dirty_state,
@@ -783,7 +782,7 @@ pub(crate) fn pass_store_data(
 				let Some(active) = store.active_chunks.get_mut(&params) else { continue };
 				active.delivered = true;
 				active.waiting.retain(|&mut w| w > dirty_state);
-				chunk_passes.push(Some(StoragePassDataArgs {
+				chunk_passes.push(Some(simple_api::StoragePassDataArgs {
 					fulfiller: entity,
 					param_id: active.param_id,
 					dirty_state,

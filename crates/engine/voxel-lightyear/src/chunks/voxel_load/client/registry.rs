@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use bevy::{log::warn, math::IVec3};
-use bile_data::streaming::api::StreamId;
+use bile_data::streaming::api as streaming_api;
 use bile_math::NonZeroRegion;
 use tile_data::{VoxelRegionResult, chunk_region};
 use voxel_data::{compressed_voxels::CompressedVoxels, voxels::Voxels};
@@ -36,12 +36,12 @@ enum PendingPayloads {
 }
 
 pub(crate) enum ClientVoxelEvent {
-	Voxels(StreamId, VoxelRegionResult),
-	Finished(StreamId),
+	Voxels(streaming_api::StreamId, VoxelRegionResult),
+	Finished(streaming_api::StreamId),
 }
 
 struct PendingVoxels {
-	stream_id: StreamId,
+	stream_id: streaming_api::StreamId,
 	key: VoxelRequestKey,
 	cancellation: CancellationToken,
 	excluded_chunks: HashSet<IVec3>,
@@ -92,7 +92,7 @@ fn filter_excluded_chunks(
 impl ClientLoadRegistry {
 	pub(crate) fn request_voxels(
 		&mut self,
-		stream_id: StreamId,
+		stream_id: streaming_api::StreamId,
 		cancellation: CancellationToken,
 		request: VoxelRequest,
 		excluded_chunks: HashSet<IVec3>,

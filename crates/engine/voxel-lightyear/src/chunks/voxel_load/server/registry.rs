@@ -2,9 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::log::warn;
 use bevy::prelude::*;
-use bile_data::{
-	streaming::api::{DirtyDataArgs, FinishArgs, PushArgs, Requester, SimpleRequesterAPI},
-};
+use bile_data::streaming::api as streaming_api;
 use lightyear::prelude::PeerId;
 use voxel_data::{compressed_voxels::CompressedVoxels, grid::GridId};
 use voxel_sources::{
@@ -82,21 +80,21 @@ pub(crate) struct ServerVoxelLoadNode {
 	voxels: StreamGatherer<VoxelData>,
 }
 
-impl SimpleRequesterAPI<VoxelData> for ServerVoxelLoadNode {
-	fn push(&mut self, pushes: &mut [Option<PushArgs<VoxelData>>]) {
+impl streaming_api::SimpleRequesterAPI<VoxelData> for ServerVoxelLoadNode {
+	fn push(&mut self, pushes: &mut [Option<streaming_api::PushArgs<VoxelData>>]) {
 		for push in pushes {
-			let Some(PushArgs { stream_id, param_id, dirty_state, data }) = push.take() else { continue };
+			let Some(streaming_api::PushArgs { stream_id, param_id, dirty_state, data }) = push.take() else { continue };
 			self.voxels.push_data(stream_id, param_id, dirty_state, data);
 		}
 	}
 
-	fn finish(&mut self, finishes: &[FinishArgs]) {
+	fn finish(&mut self, finishes: &[streaming_api::FinishArgs]) {
 		for finish in finishes {
 			self.voxels.finish_data(finish.stream_id, finish.param_id);
 		}
 	}
 
-	fn dirty_data(&mut self, dirtied: &[DirtyDataArgs<'_, VoxelData>]) {
+	fn dirty_data(&mut self, dirtied: &[streaming_api::DirtyDataArgs<'_, VoxelData>]) {
 		for dirty in dirtied {
 			self.voxels.dirty_data(dirty.param_id, dirty.diff);
 		}
@@ -177,7 +175,7 @@ impl PendingVoxelLoads {
 		self.outgoing.extend(messages);
 	}
 
-	pub(super) fn update(&mut self, node: (Entity, &mut ServerVoxelLoadNode), requester: &mut Requester<VoxelData>) {
+	pub(super) fn update(&mut self, node: (Entity, &mut ServerVoxelLoadNode), requester: &mut streaming_api::Requester<VoxelData>) {
 		let (entity, node) = node;
 		let mut to_cancel = Vec::new();
 		let mut to_request = Vec::new();
@@ -238,7 +236,7 @@ impl PendingVoxelLoads {
 		&mut self,
 		mut connected: impl FnMut(PeerId) -> bool,
 		node: (Entity, &mut ServerVoxelLoadNode),
-		requester: &mut Requester<VoxelData>,
+		requester: &mut streaming_api::Requester<VoxelData>,
 	) {
 		let (entity, node) = node;
 		let disconnected: Vec<_> = self.by_owner.keys()
