@@ -534,7 +534,6 @@ fn pass_tree_data(
 		active.delivered = true;
 		active.waiting.retain(|&mut w| w > dirty_state);
 		chunk_passes.push(Some(simple_api::StoragePassDataArgs {
-			fulfiller: entity,
 			param_id: active.param_id,
 			dirty_state,
 			data,
@@ -565,7 +564,7 @@ fn pass_tree_data(
 		voxels.finish(&voxel_finishes);
 	}
 	if !chunk_passes.is_empty() {
-		chunks.pass_data(&mut chunk_passes);
+		chunks.pass_data(entity, &mut chunk_passes);
 	}
 }
 

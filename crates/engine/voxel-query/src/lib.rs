@@ -259,14 +259,13 @@ fn update_occupancy_tiles(
 		state.build = None;
 		state.passed = true;
 		passes.push(Some(simple_api::StoragePassDataArgs {
-			fulfiller: entity,
 			param_id: state.param_id,
 			dirty_state: DirtyState::UpToDate,
 			data: output,
 		}));
 	}
 	if !passes.is_empty() {
-		passer.pass_data(&mut passes);
+		passer.pass_data(entity, &mut passes);
 	}
 }
 

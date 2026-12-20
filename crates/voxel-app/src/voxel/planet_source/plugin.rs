@@ -618,7 +618,6 @@ fn pass_planet_data(
 		active.delivered = true;
 		active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
 		chunk_passes.push(Some(simple_api::StoragePassDataArgs {
-			fulfiller: entity,
 			param_id: active.param_id,
 			dirty_state: DirtyState::UpToDate,
 			data,
@@ -648,7 +647,6 @@ fn pass_planet_data(
 					active.delivered = true;
 					active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
 					chunk_passes.push(Some(simple_api::StoragePassDataArgs {
-						fulfiller: entity,
 						param_id: active.param_id,
 						dirty_state: DirtyState::UpToDate,
 						data,
@@ -665,7 +663,7 @@ fn pass_planet_data(
 		voxels.finish(&voxel_finishes);
 	}
 	if !chunk_passes.is_empty() {
-		chunks.pass_data(&mut chunk_passes);
+		chunks.pass_data(entity, &mut chunk_passes);
 	}
 }
 

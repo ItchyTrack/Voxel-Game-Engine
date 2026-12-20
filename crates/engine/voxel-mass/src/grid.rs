@@ -208,13 +208,12 @@ pub(crate) fn update_grid_masses(
 	if !to_pass.is_empty() {
 		let mut passes: SmallVec<[Option<simple_api::StoragePassDataArgs<GridMass>>; 8]> = to_pass.iter()
 			.map(|&(param_id, mass)| Some(simple_api::StoragePassDataArgs {
-				fulfiller: entity,
 				param_id,
 				dirty_state: DirtyState::UpToDate,
 				data: mass,
 			}))
 			.collect();
-		passer.pass_data(&mut passes);
+		passer.pass_data(entity, &mut passes);
 	}
 }
 
