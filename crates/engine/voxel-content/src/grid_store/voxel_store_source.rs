@@ -5,7 +5,7 @@ use bile_data::{
 	DirtyState, ParamId, cancel_range::in_cancel_range, simple::{
 		api as simple_api,
 		ownership::api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
-	}, streaming::{api as streaming_api, gather::{self, GatherFinishArgs, GatherPushArgs}},
+	}, streaming::{api as streaming_api, gather},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBounds, NodeBoundsParts, SceneNodeId, SceneNodeIndex};
@@ -690,14 +690,13 @@ pub(crate) fn pass_store_data(
 	let store = &mut *store;
 	let pending_bounds = std::mem::take(&mut store.pending_bounds);
 	if !pending_bounds.is_empty() {
-		let mut pushes: SmallVec<[Option<GatherPushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
+		let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
 		for &(stream_id, node_id) in &pending_bounds {
 			if let Some(grid) = scene_nodes.entity(node_id)
 				&& let Some(region) = store.grids.get(&grid).and_then(GridStore::available_area)
 			{
 				store.reported_bounds.insert(grid, region);
-				pushes.push(Some(GatherPushArgs {
-					source_entity: entity,
+				pushes.push(Some(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: DirtyState::UpToDate,
 					data: region,
@@ -705,25 +704,24 @@ pub(crate) fn pass_store_data(
 			}
 		}
 		if !pushes.is_empty() {
-			bounds.push(&mut pushes);
+			bounds.push(entity, &mut pushes);
 		}
-		let finishes: SmallVec<[GatherFinishArgs; 8]> = pending_bounds.iter()
-			.map(|&(stream_id, _)| GatherFinishArgs { source_entity: entity, stream_id })
+		let finishes: SmallVec<[streaming_api::StreamId; 8]> = pending_bounds.iter()
+			.map(|&(stream_id, _)| stream_id)
 			.collect();
-		bounds.finish(&finishes);
+		bounds.finish(entity, &finishes);
 	}
 
 	let pending_mass = std::mem::take(&mut store.pending_mass);
 	if !pending_mass.is_empty() {
-		let mut pushes: SmallVec<[Option<GatherPushArgs<GridMassParts>>; 8]> = SmallVec::new();
+		let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<GridMassParts>>; 8]> = SmallVec::new();
 		for &(stream_id, grid) in &pending_mass {
 			if store.grids.contains_key(&grid) {
 				let part = MassPart {
 					properties: store.owned_mass.get(&grid).copied().unwrap_or(MassProperties::ZERO),
 					error: store.mass_errors.get(&grid).copied().unwrap_or(MassError::ZERO),
 				};
-				pushes.push(Some(GatherPushArgs {
-					source_entity: entity,
+				pushes.push(Some(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: DirtyState::UpToDate,
 					data: part,
@@ -731,22 +729,22 @@ pub(crate) fn pass_store_data(
 			}
 		}
 		if !pushes.is_empty() {
-			mass.push(&mut pushes);
+			mass.push(entity, &mut pushes);
 		}
-		let finishes: SmallVec<[GatherFinishArgs; 8]> = pending_mass.iter()
-			.map(|&(stream_id, _)| GatherFinishArgs { source_entity: entity, stream_id })
+		let finishes: SmallVec<[streaming_api::StreamId; 8]> = pending_mass.iter()
+			.map(|&(stream_id, _)| stream_id)
 			.collect();
-		mass.finish(&finishes);
+		mass.finish(entity, &finishes);
 	}
 
-	let mut voxel_pushes: SmallVec<[Option<GatherPushArgs<VoxelData>>; 8]> = SmallVec::new();
-	let mut voxel_finishes: SmallVec<[GatherFinishArgs; 8]> = SmallVec::new();
+	let mut voxel_pushes: SmallVec<[Option<streaming_api::StoragePushArgs<VoxelData>>; 8]> = SmallVec::new();
+	let mut voxel_finishes: SmallVec<[streaming_api::StreamId; 8]> = SmallVec::new();
 	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
 
 	for stream_id in std::mem::take(&mut store.immediate_finishes) {
 		let Some(stream) = store.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 		stream.finished = true;
-		voxel_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
+		voxel_finishes.push(stream_id);
 	}
 	for (params, dirty_state, data) in std::mem::take(&mut store.immediate_chunk_passes) {
 		let Some(active) = store.active_chunks.get_mut(&params) else { continue };
@@ -762,8 +760,7 @@ pub(crate) fn pass_store_data(
 		match message {
 			StoreMessage::Voxels(stream_id, result) => {
 				let Some(stream) = store.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxel_pushes.push(Some(GatherPushArgs {
-					source_entity: entity,
+				voxel_pushes.push(Some(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: stream.dirty_state,
 					data: Arc::new(result),
@@ -772,7 +769,7 @@ pub(crate) fn pass_store_data(
 			StoreMessage::Finished(stream_id) => {
 				let Some(stream) = store.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxel_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
+				voxel_finishes.push(stream_id);
 			}
 			StoreMessage::Chunk(params, id, data) => {
 				let Some(in_flight) = store.chunk_requests.get(&params).filter(|state| state.id == id) else { continue };
@@ -790,10 +787,10 @@ pub(crate) fn pass_store_data(
 		}
 	}
 	if !voxel_pushes.is_empty() {
-		voxels.push(&mut voxel_pushes);
+		voxels.push(entity, &mut voxel_pushes);
 	}
 	if !voxel_finishes.is_empty() {
-		voxels.finish(&voxel_finishes);
+		voxels.finish(entity, &voxel_finishes);
 	}
 	if !chunk_passes.is_empty() {
 		chunks.pass_data(entity, &mut chunk_passes);

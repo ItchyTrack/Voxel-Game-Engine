@@ -6,7 +6,7 @@ use bile_data::{
 	BileDataSchedule, BileDataSystemSet, DirtyState, ParamId, cancel_range::in_cancel_range, simple::{
 		api as simple_api,
 		ownership::{api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI}, storage::BileRegisterOwnershipFulfiller},
-	}, streaming::{api as streaming_api, gather::{self, BileRegisterGather, GatherFinishArgs, GatherPushArgs}},
+	}, streaming::{api as streaming_api, gather::{self, BileRegisterGather}},
 };
 use bile_tiles::{TileIndex, TileKeyMap};
 use crossbeam_channel::{Receiver, Sender};
@@ -473,11 +473,10 @@ fn pass_tree_data(
 	let node = &mut *node;
 	let pending_bounds = std::mem::take(&mut node.pending_bounds);
 	if !pending_bounds.is_empty() {
-		let mut pushes: SmallVec<[Option<GatherPushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
+		let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
 		for &(stream_id, node_id, _, _) in &pending_bounds {
 			if scene_nodes.entity(node_id).is_some_and(|grid| node.is_mine(grid)) {
-				pushes.push(Some(GatherPushArgs {
-					source_entity: entity,
+				pushes.push(Some(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: DirtyState::UpToDate,
 					data: node.bounds,
@@ -485,22 +484,21 @@ fn pass_tree_data(
 			}
 		}
 		if !pushes.is_empty() {
-			bounds.push(&mut pushes);
+			bounds.push(entity, &mut pushes);
 		}
-		let finishes: SmallVec<[GatherFinishArgs; 8]> = pending_bounds.iter()
-			.map(|&(stream_id, _, _, _)| GatherFinishArgs { source_entity: entity, stream_id })
+		let finishes: SmallVec<[streaming_api::StreamId; 8]> = pending_bounds.iter()
+			.map(|&(stream_id, _, _, _)| stream_id)
 			.collect();
-		bounds.finish(&finishes);
+		bounds.finish(entity, &finishes);
 	}
 
 	let pending_mass = std::mem::take(&mut node.pending_mass);
 	if !pending_mass.is_empty() {
-		let mut pushes: SmallVec<[Option<GatherPushArgs<GridMassParts>>; 8]> = SmallVec::new();
+		let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<GridMassParts>>; 8]> = SmallVec::new();
 		for &(stream_id, grid) in &pending_mass {
 			if node.is_mine(grid) {
 				let properties = node.mass.replaced([(node.given_away_mass, MassProperties::ZERO)]);
-				pushes.push(Some(GatherPushArgs {
-					source_entity: entity,
+				pushes.push(Some(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: DirtyState::UpToDate,
 					data: MassPart { properties, error: MassError::ZERO },
@@ -508,19 +506,16 @@ fn pass_tree_data(
 			}
 		}
 		if !pushes.is_empty() {
-			mass.push(&mut pushes);
+			mass.push(entity, &mut pushes);
 		}
-		let finishes: SmallVec<[GatherFinishArgs; 8]> = pending_mass.iter()
-			.map(|&(stream_id, _)| GatherFinishArgs { source_entity: entity, stream_id })
+		let finishes: SmallVec<[streaming_api::StreamId; 8]> = pending_mass.iter()
+			.map(|&(stream_id, _)| stream_id)
 			.collect();
-		mass.finish(&finishes);
+		mass.finish(entity, &finishes);
 	}
 
-	let mut voxel_pushes: SmallVec<[Option<GatherPushArgs<VoxelData>>; 8]> = SmallVec::new();
-	let mut voxel_finishes: SmallVec<[GatherFinishArgs; 8]> = std::mem::take(&mut node.immediate_finishes)
-		.into_iter()
-		.map(|stream_id| GatherFinishArgs { source_entity: entity, stream_id })
-		.collect();
+	let mut voxel_pushes: SmallVec<[Option<streaming_api::StoragePushArgs<VoxelData>>; 8]> = SmallVec::new();
+	let mut voxel_finishes = std::mem::take(&mut node.immediate_finishes);
 	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
 	for (params, dirty_state, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		if node.pending_mass_transfers.remove(&params)
@@ -543,8 +538,7 @@ fn pass_tree_data(
 		match message {
 			TreeMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxel_pushes.push(Some(GatherPushArgs {
-					source_entity: entity,
+				voxel_pushes.push(Some(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: stream.dirty_state,
 					data: Arc::new(result),
@@ -553,15 +547,15 @@ fn pass_tree_data(
 			TreeMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
 				stream.finished = true;
-				voxel_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
+				voxel_finishes.push(stream_id);
 			}
 		}
 	}
 	if !voxel_pushes.is_empty() {
-		voxels.push(&mut voxel_pushes);
+		voxels.push(entity, &mut voxel_pushes);
 	}
 	if !voxel_finishes.is_empty() {
-		voxels.finish(&voxel_finishes);
+		voxels.finish(entity, &voxel_finishes);
 	}
 	if !chunk_passes.is_empty() {
 		chunks.pass_data(entity, &mut chunk_passes);

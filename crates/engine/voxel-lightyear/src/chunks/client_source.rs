@@ -9,7 +9,7 @@ use bile_data::{
 		api as simple_api,
 		ownership::api::{DynOwnershipFulfillerParams, GainOwnershipArgs, OwnershipFulfillerAPI},
 	},
-	streaming::{api as streaming_api, gather::{self, GatherFinishArgs, GatherPushArgs}},
+	streaming::{api as streaming_api, gather},
 };
 use bile_math::NonZeroRegion;
 use bile_scene::{NodeBoundsParts, SceneNodeId, SceneNodeIndex};
@@ -342,10 +342,10 @@ pub(super) fn pass_client_data(
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
-	let mut voxel_pushes: SmallVec<[Option<GatherPushArgs<VoxelData>>; 8]> = SmallVec::new();
-	let mut voxel_finishes: SmallVec<[GatherFinishArgs; 8]> = SmallVec::new();
-	let mut bound_pushes: SmallVec<[Option<GatherPushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
-	let mut bound_finishes: SmallVec<[GatherFinishArgs; 8]> = SmallVec::new();
+	let mut voxel_pushes: SmallVec<[Option<streaming_api::StoragePushArgs<VoxelData>>; 8]> = SmallVec::new();
+	let mut voxel_finishes: SmallVec<[streaming_api::StreamId; 8]> = SmallVec::new();
+	let mut bound_pushes: SmallVec<[Option<streaming_api::StoragePushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
+	let mut bound_finishes: SmallVec<[streaming_api::StreamId; 8]> = SmallVec::new();
 	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
 
 	for stream_id in std::mem::take(&mut node.immediate_finishes) {
@@ -353,11 +353,11 @@ pub(super) fn pass_client_data(
 			if stream.finished { continue; }
 			stream.finished = true;
 		}
-		voxel_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
+		voxel_finishes.push(stream_id);
 	}
 	for (stream_id, node_id, param_id, allowed_tick) in std::mem::take(&mut node.pending_bounds) {
 		if !scene_nodes.entity(node_id).is_some_and(|grid| node.serves(grid)) {
-			bound_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
+			bound_finishes.push(stream_id);
 			continue;
 		}
 		let cancellation = CancellationToken::new();
@@ -381,8 +381,7 @@ pub(super) fn pass_client_data(
 			ClientVoxelEvent::Voxels(stream_id, result) => {
 				if node.streams.get(&stream_id).is_some_and(|stream| !stream.finished) {
 					let stream = &node.streams[&stream_id];
-					voxel_pushes.push(Some(GatherPushArgs {
-						source_entity: entity,
+					voxel_pushes.push(Some(streaming_api::StoragePushArgs {
 						stream_id,
 						dirty_state: stream.dirty_state,
 						data: Arc::new(result),
@@ -397,7 +396,7 @@ pub(super) fn pass_client_data(
 			ClientVoxelEvent::Finished(stream_id) => {
 				if let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) {
 					stream.finished = true;
-					voxel_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
+					voxel_finishes.push(stream_id);
 				} else if let Some(chunk_stream) = node.chunk_streams.remove(&stream_id) {
 					let key = (chunk_stream.grid, chunk_stream.chunk);
 					node.chunk_streams_by_params.remove(&key);
@@ -419,8 +418,7 @@ pub(super) fn pass_client_data(
 		match event {
 			ClientPresenceEvent::Region(stream_id, region) => {
 				if node.bounds_streams.contains_key(&stream_id) {
-					bound_pushes.push(Some(GatherPushArgs {
-						source_entity: entity,
+					bound_pushes.push(Some(streaming_api::StoragePushArgs {
 						stream_id,
 						dirty_state: DirtyState::UpToDate,
 						data: region,
@@ -429,23 +427,23 @@ pub(super) fn pass_client_data(
 			}
 			ClientPresenceEvent::Finished(stream_id) => {
 				if node.bounds_streams.remove(&stream_id).is_some() {
-					bound_finishes.push(GatherFinishArgs { source_entity: entity, stream_id });
+					bound_finishes.push(stream_id);
 				}
 			}
 		}
 	}
 
 	if !voxel_pushes.is_empty() {
-		voxels.push(&mut voxel_pushes);
+		voxels.push(entity, &mut voxel_pushes);
 	}
 	if !voxel_finishes.is_empty() {
-		voxels.finish(&voxel_finishes);
+		voxels.finish(entity, &voxel_finishes);
 	}
 	if !bound_pushes.is_empty() {
-		bounds.push(&mut bound_pushes);
+		bounds.push(entity, &mut bound_pushes);
 	}
 	if !bound_finishes.is_empty() {
-		bounds.finish(&bound_finishes);
+		bounds.finish(entity, &bound_finishes);
 	}
 	if !chunk_passes.is_empty() {
 		chunks.pass_data(entity, &mut chunk_passes);
