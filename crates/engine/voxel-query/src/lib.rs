@@ -109,9 +109,8 @@ impl simple_api::SimpleFulfillerAPI<OccupancyTile> for OccupancyTileNode {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<OccupancyTile>>]) {
-		for request in requests {
-			let Some(simple_api::RequestArgs { param_id, params, .. }) = request.take() else { continue };
+	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<OccupancyTile>>) {
+		for simple_api::RequestArgs { param_id, params, .. } in requests.drain(..) {
 			self.events.push(OccupancyNodeEvent::Request(param_id, params));
 		}
 	}
@@ -130,13 +129,9 @@ impl diff_api::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
-	fn apply(&mut self, requests: &mut [Option<DiffApplyArgs<'_, OccupancyTile>>]) -> SmallVec<[bool; 4]> {
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, OccupancyTile>>) -> SmallVec<[bool; 4]> {
 		let mut out = SmallVec::with_capacity(requests.len());
-		for req in requests {
-			let Some(DiffApplyArgs { params: tile, data: output, diffs: edits, .. }) = req.take() else {
-				out.push(false);
-				continue;
-			};
+		for DiffApplyArgs { params: tile, data: output, diffs: edits, .. } in requests.drain(..) {
 			for edit in &edits {
 				edit.edit().apply_to_occupancy(tile.1.region, &mut output.get_or_insert_default().tree);
 			}
@@ -147,9 +142,8 @@ impl diff_api::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
 }
 
 impl streaming_api::SimpleRequesterAPI<VoxelData> for OccupancyTileNode {
-	fn push(&mut self, pushes: &mut [Option<streaming_api::PushArgs<VoxelData>>]) {
-		for push in pushes {
-			let Some(streaming_api::PushArgs { stream_id, param_id, dirty_state, data }) = push.take() else { continue };
+	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<VoxelData>>) {
+		for streaming_api::PushArgs { stream_id, param_id, dirty_state, data } in pushes.drain(..) {
 			self.voxels.push_data(stream_id, param_id, dirty_state, data);
 		}
 	}
@@ -248,7 +242,7 @@ fn update_occupancy_tiles(
 		node.voxels.request_fresh(&mut requester, entity, &rebuild_requests);
 	}
 
-	let mut passes: SmallVec<[Option<simple_api::StoragePassDataArgs<OccupancyTile>>; 8]> = SmallVec::new();
+	let mut passes: Vec<simple_api::StoragePassDataArgs<OccupancyTile>> = Vec::new();
 	for tile in std::mem::take(&mut node.building) {
 		let Some(state) = node.tiles.get_mut(&tile) else { continue };
 		let Some(build) = &mut state.build else { continue };
@@ -258,14 +252,15 @@ fn update_occupancy_tiles(
 		};
 		state.build = None;
 		state.passed = true;
-		passes.push(Some(simple_api::StoragePassDataArgs {
+		passes.push(simple_api::StoragePassDataArgs {
 			param_id: state.param_id,
 			dirty_state: DirtyState::UpToDate,
 			data: output,
-		}));
+		});
 	}
 	if !passes.is_empty() {
 		passer.pass_data(entity, &mut passes);
+		passes.clear();
 	}
 }
 

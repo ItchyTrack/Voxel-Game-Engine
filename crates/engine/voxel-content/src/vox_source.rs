@@ -527,9 +527,8 @@ impl<T: VoxMaterialVoxel> simple_api::SimpleFulfillerAPI<ChunkData> for VoxFileS
 		}).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<ChunkData>>]) {
-		for request in requests {
-			let Some(simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
+	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<ChunkData>>) {
+		for simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick } in requests.drain(..) {
 			self.chunk_by_param.insert(param_id, (grid, chunk));
 			let active = self.active_chunks.entry((grid, chunk)).or_insert_with(|| ChunkActiveState {
 				param_id,
@@ -618,7 +617,7 @@ impl<T: VoxMaterialVoxel> OwnershipFulfillerAPI<ChunkData> for VoxFileSource<T> 
 		}
 	}
 
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut [Option<GainOwnershipArgs<ChunkData>>]) {}
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut Vec<GainOwnershipArgs<ChunkData>>) {}
 }
 
 impl<T: VoxMaterialVoxel> gather::ProducingNodeAPI<NodeBoundsParts> for VoxFileSource<T> {
@@ -775,21 +774,22 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 
 	let pending_mass = std::mem::take(&mut node.pending_mass);
 	if !pending_mass.is_empty() {
-		let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<GridMassParts>>; 8]> = SmallVec::new();
+		let mut pushes: Vec<streaming_api::StoragePushArgs<GridMassParts>> = Vec::new();
 		for &(stream_id, grid) in &pending_mass {
 			if let Some(mut part) = node.grid_mass(grid, &readers) {
 				if let Some(&given_away) = node.given_away_mass.get(&grid) {
 					part.properties = part.properties.replaced([(given_away, MassProperties::ZERO)]);
 				}
-				pushes.push(Some(streaming_api::StoragePushArgs {
+				pushes.push(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: DirtyState::UpToDate,
 					data: part,
-				}));
+				});
 			}
 		}
 		if !pushes.is_empty() {
 			mass.push(entity, &mut pushes);
+			pushes.clear();
 		}
 		let finishes: SmallVec<[streaming_api::StreamId; 8]> = pending_mass.iter()
 			.map(|&(stream_id, _)| stream_id)
@@ -797,30 +797,30 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 		mass.finish(entity, &finishes);
 	}
 
-	let mut voxel_pushes: SmallVec<[Option<streaming_api::StoragePushArgs<VoxelData>>; 8]> = SmallVec::new();
+	let mut voxel_pushes: Vec<streaming_api::StoragePushArgs<VoxelData>> = Vec::new();
 	let mut voxel_finishes = std::mem::take(&mut node.immediate_finishes);
-	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
+	let mut chunk_passes: Vec<simple_api::StoragePassDataArgs<ChunkData>> = Vec::new();
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		finish_vox_chunk_transfer(node, &readers, params.0, params.1, &data);
 		let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 		active.delivered = true;
 		active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-		chunk_passes.push(Some(simple_api::StoragePassDataArgs {
+		chunk_passes.push(simple_api::StoragePassDataArgs {
 			param_id: active.param_id,
 			dirty_state: DirtyState::UpToDate,
 			data,
-		}));
+		});
 	}
 	let messages: Vec<_> = node.receiver.try_iter().collect();
 	for message in messages {
 		match message {
 			VoxMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxel_pushes.push(Some(streaming_api::StoragePushArgs {
+				voxel_pushes.push(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: stream.dirty_state,
 					data: Arc::new(result),
-				}));
+				});
 			}
 			VoxMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
@@ -834,11 +834,11 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 					let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 					active.delivered = true;
 					active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-					chunk_passes.push(Some(simple_api::StoragePassDataArgs {
+					chunk_passes.push(simple_api::StoragePassDataArgs {
 						param_id: active.param_id,
 						dirty_state: DirtyState::UpToDate,
 						data,
-					}));
+					});
 				}
 			}
 			VoxMessage::Bounds(stream_id, _node_id, region) => {
@@ -852,26 +852,29 @@ fn pass_vox_data<T: VoxMaterialVoxel>(
 		}
 	}
 	if !bound_pushes.is_empty() {
-		let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<NodeBoundsParts>>; 8]> = bound_pushes.iter()
-			.map(|&(stream_id, region)| Some(streaming_api::StoragePushArgs {
+		let mut pushes: Vec<streaming_api::StoragePushArgs<NodeBoundsParts>> = bound_pushes.iter()
+			.map(|&(stream_id, region)| streaming_api::StoragePushArgs {
 				stream_id,
 				dirty_state: DirtyState::UpToDate,
 				data: region,
-			}))
+			})
 			.collect();
 		bounds.push(entity, &mut pushes);
+		pushes.clear();
 	}
 	if !bound_finishes.is_empty() {
 		bounds.finish(entity, &bound_finishes);
 	}
 	if !voxel_pushes.is_empty() {
 		voxels.push(entity, &mut voxel_pushes);
+		voxel_pushes.clear();
 	}
 	if !voxel_finishes.is_empty() {
 		voxels.finish(entity, &voxel_finishes);
 	}
 	if !chunk_passes.is_empty() {
 		chunks.pass_data(entity, &mut chunk_passes);
+		chunk_passes.clear();
 	}
 }
 

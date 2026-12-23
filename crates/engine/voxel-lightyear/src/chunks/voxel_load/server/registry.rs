@@ -81,9 +81,8 @@ pub(crate) struct ServerVoxelLoadNode {
 }
 
 impl streaming_api::SimpleRequesterAPI<VoxelData> for ServerVoxelLoadNode {
-	fn push(&mut self, pushes: &mut [Option<streaming_api::PushArgs<VoxelData>>]) {
-		for push in pushes {
-			let Some(streaming_api::PushArgs { stream_id, param_id, dirty_state, data }) = push.take() else { continue };
+	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<VoxelData>>) {
+		for streaming_api::PushArgs { stream_id, param_id, dirty_state, data } in pushes.drain(..) {
 			self.voxels.push_data(stream_id, param_id, dirty_state, data);
 		}
 	}

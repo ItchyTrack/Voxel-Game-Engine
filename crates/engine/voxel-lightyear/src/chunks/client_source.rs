@@ -219,9 +219,8 @@ impl simple_api::SimpleFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 		}).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<ChunkData>>]) {
-		for request in requests {
-			let Some(simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
+	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<ChunkData>>) {
+		for simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick } in requests.drain(..) {
 			self.chunk_by_param.insert(param_id, (grid, chunk));
 			let active = self.active_chunks.entry((grid, chunk)).or_insert_with(|| ChunkActiveState {
 				param_id,
@@ -307,7 +306,7 @@ impl OwnershipFulfillerAPI<ChunkData> for ClientChunkSourceNode {
 		}
 	}
 
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut [Option<GainOwnershipArgs<ChunkData>>]) {}
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut Vec<GainOwnershipArgs<ChunkData>>) {}
 }
 
 impl gather::ProducingNodeAPI<NodeBoundsParts> for ClientChunkSourceNode {
@@ -342,11 +341,11 @@ pub(super) fn pass_client_data(
 ) {
 	let (entity, mut node) = node.into_inner();
 	let node = &mut *node;
-	let mut voxel_pushes: SmallVec<[Option<streaming_api::StoragePushArgs<VoxelData>>; 8]> = SmallVec::new();
+	let mut voxel_pushes: Vec<streaming_api::StoragePushArgs<VoxelData>> = Vec::new();
 	let mut voxel_finishes: SmallVec<[streaming_api::StreamId; 8]> = SmallVec::new();
-	let mut bound_pushes: SmallVec<[Option<streaming_api::StoragePushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
+	let mut bound_pushes: Vec<streaming_api::StoragePushArgs<NodeBoundsParts>> = Vec::new();
 	let mut bound_finishes: SmallVec<[streaming_api::StreamId; 8]> = SmallVec::new();
-	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
+	let mut chunk_passes: Vec<simple_api::StoragePassDataArgs<ChunkData>> = Vec::new();
 
 	for stream_id in std::mem::take(&mut node.immediate_finishes) {
 		if let Some(stream) = node.streams.get_mut(&stream_id) {
@@ -368,11 +367,11 @@ pub(super) fn pass_client_data(
 		let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 		active.delivered = true;
 		active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-		chunk_passes.push(Some(simple_api::StoragePassDataArgs {
+		chunk_passes.push(simple_api::StoragePassDataArgs {
 			param_id: active.param_id,
 			dirty_state: DirtyState::UpToDate,
 			data,
-		}));
+		});
 	}
 
 	let voxel_events = node.state.loads.lock().unwrap().take_events();
@@ -381,11 +380,11 @@ pub(super) fn pass_client_data(
 			ClientVoxelEvent::Voxels(stream_id, result) => {
 				if node.streams.get(&stream_id).is_some_and(|stream| !stream.finished) {
 					let stream = &node.streams[&stream_id];
-					voxel_pushes.push(Some(streaming_api::StoragePushArgs {
+					voxel_pushes.push(streaming_api::StoragePushArgs {
 						stream_id,
 						dirty_state: stream.dirty_state,
 						data: Arc::new(result),
-					}));
+					});
 				} else if let Some(chunk_stream) = node.chunk_streams.get_mut(&stream_id) {
 					let offset = result.area.min() - chunk_origin(chunk_stream.chunk);
 					chunk_stream.voxels
@@ -403,11 +402,11 @@ pub(super) fn pass_client_data(
 					let Some(active) = node.active_chunks.get_mut(&key) else { continue };
 					active.delivered = true;
 					active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-					chunk_passes.push(Some(simple_api::StoragePassDataArgs {
+					chunk_passes.push(simple_api::StoragePassDataArgs {
 						param_id: active.param_id,
 						dirty_state: DirtyState::UpToDate,
 						data: chunk_stream.voxels.map(Arc::new),
-					}));
+					});
 				}
 			}
 		}
@@ -418,11 +417,11 @@ pub(super) fn pass_client_data(
 		match event {
 			ClientPresenceEvent::Region(stream_id, region) => {
 				if node.bounds_streams.contains_key(&stream_id) {
-					bound_pushes.push(Some(streaming_api::StoragePushArgs {
+					bound_pushes.push(streaming_api::StoragePushArgs {
 						stream_id,
 						dirty_state: DirtyState::UpToDate,
 						data: region,
-					}));
+					});
 				}
 			}
 			ClientPresenceEvent::Finished(stream_id) => {
@@ -435,18 +434,21 @@ pub(super) fn pass_client_data(
 
 	if !voxel_pushes.is_empty() {
 		voxels.push(entity, &mut voxel_pushes);
+		voxel_pushes.clear();
 	}
 	if !voxel_finishes.is_empty() {
 		voxels.finish(entity, &voxel_finishes);
 	}
 	if !bound_pushes.is_empty() {
 		bounds.push(entity, &mut bound_pushes);
+		bound_pushes.clear();
 	}
 	if !bound_finishes.is_empty() {
 		bounds.finish(entity, &bound_finishes);
 	}
 	if !chunk_passes.is_empty() {
 		chunks.pass_data(entity, &mut chunk_passes);
+		chunk_passes.clear();
 	}
 }
 

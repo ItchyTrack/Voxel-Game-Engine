@@ -97,9 +97,8 @@ impl simple_api::SimpleFulfillerAPI<GridMass> for GridMassNode {
 		smallvec::smallvec![Some(1.0); requests.len()]
 	}
 
-	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<GridMass>>]) {
-		for request in requests {
-			let Some(simple_api::RequestArgs { param_id, params, .. }) = request.take() else { continue };
+	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<GridMass>>) {
+		for simple_api::RequestArgs { param_id, params, .. } in requests.drain(..) {
 			self.param_ids.insert(params, param_id);
 			self.by_param.insert(param_id, params);
 			self.requested.push(params);
@@ -117,9 +116,8 @@ impl simple_api::SimpleFulfillerAPI<GridMass> for GridMassNode {
 }
 
 impl streaming_api::SimpleRequesterAPI<GridMassParts> for GridMassNode {
-	fn push(&mut self, pushes: &mut [Option<streaming_api::PushArgs<GridMassParts>>]) {
-		for push in pushes {
-			let Some(streaming_api::PushArgs { stream_id, param_id, dirty_state, data: part }) = push.take() else { continue };
+	fn push(&mut self, pushes: &mut Vec<streaming_api::PushArgs<GridMassParts>>) {
+		for streaming_api::PushArgs { stream_id, param_id, dirty_state, data: part } in pushes.drain(..) {
 			self.gatherer.push_data(stream_id, param_id, dirty_state, part);
 		}
 	}
@@ -206,14 +204,15 @@ pub(crate) fn update_grid_masses(
 		node.gatherer.restart(&mut requester, entity, &restart_refs);
 	}
 	if !to_pass.is_empty() {
-		let mut passes: SmallVec<[Option<simple_api::StoragePassDataArgs<GridMass>>; 8]> = to_pass.iter()
-			.map(|&(param_id, mass)| Some(simple_api::StoragePassDataArgs {
+		let mut passes: Vec<simple_api::StoragePassDataArgs<GridMass>> = to_pass.iter()
+			.map(|&(param_id, mass)| simple_api::StoragePassDataArgs {
 				param_id,
 				dirty_state: DirtyState::UpToDate,
 				data: mass,
-			}))
+			})
 			.collect();
 		passer.pass_data(entity, &mut passes);
+		passes.clear();
 	}
 }
 

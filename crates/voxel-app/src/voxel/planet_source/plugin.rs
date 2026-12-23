@@ -313,9 +313,8 @@ impl simple_api::SimpleFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 		}).collect()
 	}
 
-	fn request(&mut self, requests: &mut [Option<simple_api::RequestArgs<ChunkData>>]) {
-		for request in requests {
-			let Some(simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick }) = request.take() else { continue };
+	fn request(&mut self, requests: &mut Vec<simple_api::RequestArgs<ChunkData>>) {
+		for simple_api::RequestArgs { param_id, params: (grid, chunk), allowed_tick } in requests.drain(..) {
 			self.chunk_by_param.insert(param_id, (grid, chunk));
 			let active = self.active_chunks.entry((grid, chunk)).or_insert_with(|| ChunkActiveState {
 				param_id,
@@ -406,7 +405,7 @@ impl OwnershipFulfillerAPI<ChunkData> for ProceduralPlanetSource {
 		}
 	}
 
-	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut [Option<GainOwnershipArgs<ChunkData>>]) {}
+	fn gain_ownership(&mut self, _: &mut DynOwnershipFulfillerParams<ChunkData>, _: &mut Vec<GainOwnershipArgs<ChunkData>>) {}
 }
 
 impl gather::ProducingNodeAPI<NodeBoundsParts> for ProceduralPlanetSource {
@@ -551,21 +550,22 @@ fn pass_planet_data(
 	let node = &mut *node;
 	let pending_bounds = std::mem::take(&mut node.pending_bounds);
 	if !pending_bounds.is_empty() {
-		let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<NodeBoundsParts>>; 8]> = SmallVec::new();
+		let mut pushes: Vec<streaming_api::StoragePushArgs<NodeBoundsParts>> = Vec::new();
 		for &(stream_id, node_id, _, _) in &pending_bounds {
 			if let Some(grid) = scene_nodes.entity(node_id)
 				&& let Some(tile_index) = node.tile_index(grid)
 				&& let Some(tile) = planet_tiles().get(tile_index)
 			{
-				pushes.push(Some(streaming_api::StoragePushArgs {
+				pushes.push(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: DirtyState::UpToDate,
 					data: tile.bounds,
-				}));
+				});
 			}
 		}
 		if !pushes.is_empty() {
 			bounds.push(entity, &mut pushes);
+			pushes.clear();
 		}
 		let finishes: SmallVec<[streaming_api::StreamId; 8]> = pending_bounds.iter()
 			.map(|&(stream_id, _, _, _)| stream_id)
@@ -588,42 +588,43 @@ fn pass_planet_data(
 		}
 	}
 	if !mass_pushes.is_empty() {
-		let mut pushes: SmallVec<[Option<streaming_api::StoragePushArgs<GridMassParts>>; 8]> = mass_pushes.iter()
-			.map(|&(stream_id, part)| Some(streaming_api::StoragePushArgs {
+		let mut pushes: Vec<streaming_api::StoragePushArgs<GridMassParts>> = mass_pushes.iter()
+			.map(|&(stream_id, part)| streaming_api::StoragePushArgs {
 				stream_id,
 				dirty_state: DirtyState::UpToDate,
 				data: part,
-			}))
+			})
 			.collect();
 		mass.push(entity, &mut pushes);
+		pushes.clear();
 	}
 	if !mass_finishes.is_empty() {
 		mass.finish(entity, &mass_finishes);
 	}
 
-	let mut voxel_pushes: SmallVec<[Option<streaming_api::StoragePushArgs<VoxelData>>; 8]> = SmallVec::new();
+	let mut voxel_pushes: Vec<streaming_api::StoragePushArgs<VoxelData>> = Vec::new();
 	let mut voxel_finishes = std::mem::take(&mut node.immediate_finishes);
-	let mut chunk_passes: SmallVec<[Option<simple_api::StoragePassDataArgs<ChunkData>>; 8]> = SmallVec::new();
+	let mut chunk_passes: Vec<simple_api::StoragePassDataArgs<ChunkData>> = Vec::new();
 	for (params, data) in std::mem::take(&mut node.immediate_chunk_passes) {
 		finish_planet_chunk_transfer(node, params.0, params.1);
 		let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 		active.delivered = true;
 		active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-		chunk_passes.push(Some(simple_api::StoragePassDataArgs {
+		chunk_passes.push(simple_api::StoragePassDataArgs {
 			param_id: active.param_id,
 			dirty_state: DirtyState::UpToDate,
 			data,
-		}));
+		});
 	}
 	for message in messages {
 		match message {
 			PlanetMessage::Voxels(stream_id, result) => {
 				let Some(stream) = node.streams.get(&stream_id).filter(|stream| !stream.finished) else { continue };
-				voxel_pushes.push(Some(streaming_api::StoragePushArgs {
+				voxel_pushes.push(streaming_api::StoragePushArgs {
 					stream_id,
 					dirty_state: stream.dirty_state,
 					data: Arc::new(result),
-				}));
+				});
 			}
 			PlanetMessage::Finished(stream_id) => {
 				let Some(stream) = node.streams.get_mut(&stream_id).filter(|stream| !stream.finished) else { continue };
@@ -637,11 +638,11 @@ fn pass_planet_data(
 					let Some(active) = node.active_chunks.get_mut(&params) else { continue };
 					active.delivered = true;
 					active.waiting.retain(|&mut w| w > DirtyState::UpToDate);
-					chunk_passes.push(Some(simple_api::StoragePassDataArgs {
+					chunk_passes.push(simple_api::StoragePassDataArgs {
 						param_id: active.param_id,
 						dirty_state: DirtyState::UpToDate,
 						data,
-					}));
+					});
 				}
 			}
 			PlanetMessage::Mass(..) => {}
@@ -649,12 +650,14 @@ fn pass_planet_data(
 	}
 	if !voxel_pushes.is_empty() {
 		voxels.push(entity, &mut voxel_pushes);
+		voxel_pushes.clear();
 	}
 	if !voxel_finishes.is_empty() {
 		voxels.finish(entity, &voxel_finishes);
 	}
 	if !chunk_passes.is_empty() {
 		chunks.pass_data(entity, &mut chunk_passes);
+		chunk_passes.clear();
 	}
 }
 

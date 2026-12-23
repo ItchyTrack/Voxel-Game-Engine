@@ -105,10 +105,11 @@ impl<'w, 's> GridStoreEditApi<'w, 's> {
 		// previous owner builds the baseline chunk.
 		if !acquiring.is_empty() {
 			let mut transferer = self.store.p1();
-			let mut transfers: SmallVec<[Option<TransferArgs<ChunkData>>; 8]> = acquiring.into_iter()
-				.map(|chunk| Some(TransferArgs { to: store_entity, params: (grid, chunk) }))
+			let mut transfers: Vec<TransferArgs<ChunkData>> = acquiring.into_iter()
+				.map(|chunk| TransferArgs { to: store_entity, params: (grid, chunk) })
 				.collect();
 			transferer.transfer(&mut transfers);
+			transfers.clear();
 		}
 		Ok((edit_id, generation))
 	}
