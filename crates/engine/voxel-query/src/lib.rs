@@ -84,6 +84,7 @@ struct OccupancyTileNode {
 	tiles_by_voxels: FxHashMap<VoxelRequest, FxHashSet<OccupancyParams>>,
 	building: FxHashSet<OccupancyParams>,
 	dirtied: Vec<(ParamId, Option<VoxelEdit>)>,
+	diff_passes: Vec<diff_api::StorageDiffPassDataArgs<OccupancyTile>>,
 }
 
 impl OccupancyTileNode {
@@ -129,15 +130,13 @@ impl diff_api::DiffApplyingNode<OccupancyTile> for OccupancyTileNode {
 		smallvec::smallvec![Some(0.5); requests.len()]
 	}
 
-	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<'_, OccupancyTile>>) -> SmallVec<[bool; 4]> {
-		let mut out = SmallVec::with_capacity(requests.len());
-		for DiffApplyArgs { params: tile, data: output, diffs: edits, .. } in requests.drain(..) {
+	fn apply(&mut self, requests: &mut Vec<DiffApplyArgs<OccupancyTile>>) {
+		for DiffApplyArgs { param_id, params: tile, data: mut output, diffs: edits, last_applied_tick } in requests.drain(..) {
 			for edit in &edits {
 				edit.edit().apply_to_occupancy(tile.1.region, &mut output.get_or_insert_default().tree);
 			}
-			out.push(true);
+			self.diff_passes.push(diff_api::StorageDiffPassDataArgs { param_id, last_applied_tick, data: output });
 		}
-		out
 	}
 }
 
@@ -289,6 +288,16 @@ fn decide_occupancy_components(
 	}
 }
 
+fn pass_diff_occupancy_tiles(
+	mut node: Single<&mut OccupancyTileNode>,
+	mut passer: diff_api::DataPasser<OccupancyTile>,
+) {
+	if !node.diff_passes.is_empty() {
+		passer.pass_data(&mut node.diff_passes);
+		node.diff_passes.clear();
+	}
+}
+
 #[derive(Default)]
 pub struct VoxelQueryPlugin;
 
@@ -306,6 +315,7 @@ impl Plugin for VoxelQueryPlugin {
 			.add_systems(BileDataSchedule, (
 				dirty_occupancy_tiles.in_set(BileDataSystemSet::PropagateDirty),
 				update_occupancy_tiles.in_set(BileDataSystemSet::Request),
+				pass_diff_occupancy_tiles.in_set(BileDataSystemSet::PassData),
 			));
 	}
 }
